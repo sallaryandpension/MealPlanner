@@ -4,7 +4,7 @@ import * as R from './rules.js';
 const main = document.getElementById('main');
 const dlg = document.getElementById('dlg');
 const TITLES = { week: 'תכנון ארוחות', prep: 'לו״ז הכנות', shop: 'רשימת קניות', settings: 'הגדרות' };
-const DEFAULT_SETTINGS = { dinnerTime: '19:00', lunchTime: '13:00', quietStart: '23:00', quietEnd: '07:00', planningDay: 6, planningTime: '20:00' };
+const DEFAULT_SETTINGS = { breakfastTime: '08:00', lunchTime: '13:00', dinnerTime: '19:00', quietStart: '23:00', quietEnd: '07:00', planningDay: 6, planningTime: '20:00' };
 const DEFAULT_PUSH = { serverUrl: '', deviceKey: '', vapidKey: '', enabled: false, lastSync: 0, lastError: '', pending: null };
 let state, view = 'week', weekOffset = 0, saveTimer, syncTimer;
 
@@ -53,9 +53,11 @@ function migrate(s) {
     typesVersion: R.TYPES_VERSION,
     settings: { ...DEFAULT_SETTINGS, ...(s.settings || {}) },
     types,
-    meals: (Array.isArray(s.meals) ? s.meals : []).map(m => (Array.isArray(m.items) ? m : {
-      id: m.id, date: m.date, time: m.time, items: oldMealToItems(m),
-    })),
+    meals: (Array.isArray(s.meals) ? s.meals : []).map(m => {
+      const meal = Array.isArray(m.items) ? m : { id: m.id, date: m.date, time: m.time, items: oldMealToItems(m) };
+      if (!R.SLOTS[meal.slot]) meal.slot = R.slotFromTime(meal.time);  // meals saved with a clock time
+      return meal;
+    }),
     taskStatus: v1 ? {} : s.taskStatus || {},
     shopping: s.shopping || {},
     push: { ...DEFAULT_PUSH, ...(s.push || {}) },
@@ -81,7 +83,7 @@ const allTasks = () => state.meals.flatMap(tasksForMeal);
 function mealsInWeek(ws) {
   const a = R.ymd(ws), b = R.ymd(R.addDays(ws, 7));
   return state.meals.filter(m => m.date >= a && m.date < b)
-    .sort((x, y) => (x.date + x.time).localeCompare(y.date + y.time));
+    .sort((x, y) => x.date.localeCompare(y.date) || R.SLOT_ORDER.indexOf(x.slot) - R.SLOT_ORDER.indexOf(y.slot));
 }
 const when = d => `${R.DAYS_SHORT[d.getDay()]} ${R.fmtHM(d)}`;
 
@@ -112,7 +114,7 @@ function taskRow(t) {
     <div class="t-when">${when(t.fireAt)}</div>
     <div class="t-body">
       <div class="t-title">${icon(t.cat)} ${esc(t.title)}</div>
-      <div class="t-sub">לארוחה של ${R.DAYS[t.mealAt.getDay()]} ${R.fmtHM(t.mealAt)}${notes ? ' · ' + notes : ''}</div>
+      <div class="t-sub">לארוחת ${R.slotLabel(t.meal)} של ${R.DAYS[t.mealAt.getDay()]}${notes ? ' · ' + notes : ''}</div>
     </div>
     <div class="t-act">${btns}</div>
   </div>`;
@@ -150,7 +152,7 @@ function mealCard(m) {
   }).join('');
   const chips = tasksForMeal(m).map(t => `<span class="chip ${t.status}">${icon(t.cat)} ${when(t.fireAt)}</span>`).join('');
   return `<button class="meal" data-act="edit-meal" data-id="${m.id}">
-    <span class="m-time">${esc(m.time)}</span>
+    <span class="m-time">${R.slotLabel(m)}</span>
     <span class="m-body">${items}${chips ? `<span class="chips">${chips}</span>` : ''}</span>
   </button>`;
 }
@@ -237,7 +239,10 @@ function viewSettings() {
     </section>
     <section class="card form">
       <h2>זמנים</h2>
-      <label>שעת ארוחה רגילה<input type="time" data-setting="dinnerTime" value="${s.dinnerTime}"></label>
+      <p class="muted">באיזו שעה בערך כל ארוחה – לפי זה מחושבות התזכורות.</p>
+      <div class="row3 slots3"><label>בוקר<input type="time" data-setting="breakfastTime" value="${s.breakfastTime}"></label>
+      <label>צהריים<input type="time" data-setting="lunchTime" value="${s.lunchTime}"></label>
+      <label>ערב<input type="time" data-setting="dinnerTime" value="${s.dinnerTime}"></label></div>
       <div class="row2"><label>יום תכנון שבועי<select data-setting="planningDay">${dayOpts}</select></label>
       <label>בשעה<input type="time" data-setting="planningTime" value="${s.planningTime}"></label></div>
       <div class="row2"><label>שעות שקט מ־<input type="time" data-setting="quietStart" value="${s.quietStart}"></label>
@@ -397,7 +402,7 @@ function buildReminders() {
       id: t.id,
       fireAt: t.fireAt.getTime(),
       title: `${icon(t.cat)} ${t.title}`,
-      body: `לארוחה של ${R.DAYS[t.mealAt.getDay()]} ${R.fmtHM(t.mealAt)}`,
+      body: `לארוחת ${R.slotLabel(t.meal)} של ${R.DAYS[t.mealAt.getDay()]}`,
       url: './?task=' + encodeURIComponent(t.id),
     }));
   const plan = nextPlanningTime();
@@ -447,19 +452,20 @@ function itemRow(i) {
     <button type="button" class="icon-btn small" data-act="del-row" aria-label="הסרה">✕</button>
   </div>`;
 }
+// The first meal of a day defaults to noon, any further one to evening.
+const defaultSlot = (date, exceptId) => (state.meals.some(x => x.date === date && x.id !== exceptId) ? 'dinner' : 'lunch');
+const slotButtons = sel => R.SLOT_ORDER.map(k => `<label class="seg"><input type="radio" name="slot" value="${k}"${k === sel ? ' checked' : ''}><span>${R.SLOTS[k].label}</span></label>`).join('');
 function openMeal(id, date) {
   const m = id ? structuredClone(state.meals.find(x => x.id === id))
-    : { id: null, date, time: state.settings.dinnerTime, items: [] };
+    : { id: null, date, slot: defaultSlot(date), items: [] };
   if (!m) return;
   const chips = state.types.map(t =>
     `<button type="button" class="type-chip" data-act="add-item" data-type="${esc(t.id)}">${t.icon} ${esc(t.name)} +</button>`).join('');
   dlg.innerHTML = `<form class="sheet" id="mealForm">
     <header class="sheet-h"><h2>${id ? 'עריכת ארוחה' : 'ארוחה חדשה'}</h2>
       <button type="button" class="icon-btn" data-act="close" aria-label="סגירה">✕</button></header>
-    <div class="row2">
-      <label>תאריך<input type="date" name="date" value="${m.date}" required></label>
-      <label>שעה<input type="time" name="time" value="${m.time}" required></label>
-    </div>
+    <label>תאריך<input type="date" name="date" value="${m.date}" required></label>
+    <div class="segs" role="radiogroup" aria-label="ארוחה">${slotButtons(m.slot)}</div>
     <h3>מה מבשלים?</h3>
     <div class="type-chips">${chips}</div>
     <div id="items">${(m.items || []).map(itemRow).join('')}</div>
@@ -472,9 +478,16 @@ function openMeal(id, date) {
   </form>`;
   dlg.dataset.mealId = id || '';
   const f = document.getElementById('mealForm');
+  let slotTouched = !!id;
   updatePreview(f);
   f.addEventListener('input', () => updatePreview(f));
-  f.addEventListener('change', () => updatePreview(f));
+  f.addEventListener('change', e => {
+    if (e.target.name === 'slot') slotTouched = true;
+    if (e.target.name === 'date' && !slotTouched && e.target.value) {
+      f.querySelector(`input[name=slot][value=${defaultSlot(e.target.value)}]`).checked = true;
+    }
+    updatePreview(f);
+  });
   f.addEventListener('submit', e => { e.preventDefault(); saveMeal(f); });
   dlg.showModal();
 }
@@ -482,7 +495,7 @@ function readMeal(f) {
   return {
     id: dlg.dataset.mealId || 'preview',
     date: f.elements.date.value,
-    time: f.elements.time.value || state.settings.dinnerTime,
+    slot: f.querySelector('input[name=slot]:checked')?.value || 'dinner',
     items: [...f.querySelectorAll('.item-row')].map(r => {
       const cb = r.querySelector('.ir-frozen');
       return { id: r.dataset.itemId, typeId: r.dataset.typeId, note: r.querySelector('.ir-note').value.trim(), frozen: cb ? cb.checked : false };
@@ -514,7 +527,7 @@ function saveMeal(f) {
   if (dlg.dataset.mealId) {
     const i = state.meals.findIndex(x => x.id === m.id);
     const old = state.meals[i];
-    if (old.date !== m.date || old.time !== m.time) clearStatuses(m.id);
+    if (old.date !== m.date || old.slot !== m.slot) clearStatuses(m.id);
     state.meals[i] = m;
   } else {
     m.id = R.uid();

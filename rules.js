@@ -12,6 +12,17 @@ export const weekStart = d => { const x = new Date(d.getFullYear(), d.getMonth()
 export const fmtDM = d => `${pad(d.getDate())}/${pad(d.getMonth() + 1)}`;
 export const fmtHM = d => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
 const hm = s => { const [h, m] = (s || '00:00').split(':').map(Number); return h * 60 + m; };
+// ---------- meals of the day ----------
+// A meal is morning / noon / evening; the clock time used for reminders comes from settings.
+export const SLOTS = {
+  morning: { label: 'בוקר', setting: 'breakfastTime' },
+  lunch: { label: 'צהריים', setting: 'lunchTime' },
+  dinner: { label: 'ערב', setting: 'dinnerTime' },
+};
+export const SLOT_ORDER = ['morning', 'lunch', 'dinner'];
+export const slotFromTime = t => (!t ? 'dinner' : t < '11:00' ? 'morning' : t < '16:00' ? 'lunch' : 'dinner');
+export const mealTime = (meal, s) => s[SLOTS[meal.slot]?.setting] || meal.time || s.dinnerTime || '19:00';
+export const slotLabel = meal => SLOTS[meal.slot]?.label || 'ערב';
 export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
 // ---------- supermarket aisles (shopping list) ----------
@@ -79,7 +90,7 @@ export function adjustQuiet(d, s) {
 
 // One reminder per item that needs prep (a frozen item needs thawing; an item marked fresh needs nothing).
 export function computeMealTasks(meal, types, settings) {
-  const mealAt = toDate(meal.date, meal.time || settings.dinnerTime);
+  const mealAt = toDate(meal.date, mealTime(meal, settings));
   const out = [];
   for (const item of meal.items || []) {
     const type = types.find(t => t.id === item.typeId);

@@ -170,6 +170,18 @@ dialog::backdrop { background: rgba(0, 0, 0, .4); }
 .pv-row.warn { color: var(--warn); }
 .warn-txt { font-size: 13px; font-weight: 600; margin-top: 2px; }
 
+/* morning / noon / evening selector */
+.segs { display: flex; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; margin-bottom: 12px; background: var(--card); }
+.seg { flex: 1; margin: 0; cursor: pointer; }
+.seg input { position: absolute; opacity: 0; pointer-events: none; }
+.seg span { display: block; text-align: center; padding: 10px 0; font-size: 16px; color: var(--ink); font-weight: 600; }
+.seg + .seg span { border-inline-start: 1px solid var(--line); }
+.seg input:checked + span { background: var(--accent); color: var(--accent-ink); }
+.seg input:focus-visible + span { outline: 2px solid var(--accent); outline-offset: -2px; }
+.slots3 { grid-template-columns: 1fr 1fr 1fr; }
+.slots3 > label:first-child { grid-column: auto; }
+.m-time { min-width: 52px; }
+
 /* meal items */
 .type-chips { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
 .type-chip {
