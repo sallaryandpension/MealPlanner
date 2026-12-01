@@ -50,7 +50,10 @@ export const DEFAULT_TYPES = [
   { id: 't-beef', name: 'בשר', icon: '🥩', action: 'thaw', hours: 24 },
   { id: 't-chicken', name: 'עוף', icon: '🍗', action: 'thaw', hours: 24 },
   { id: 't-fish', name: 'דגים', icon: '🐟', action: 'thaw', hours: 12 },
+  { id: 't-sausage', name: 'נקניקיות', icon: '🌭', action: 'thaw', hours: 1 },
 ];
+// Bumped when a new default type is added, so existing phones get it once (and can still delete it).
+export const TYPES_VERSION = 2;
 
 export function itemLabel(item, type) {
   if (!type) return item.note || 'סוג שנמחק';

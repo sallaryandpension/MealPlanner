@@ -1,5 +1,5 @@
 // Service worker: lets the app open offline, and (from milestone 3) shows push reminders.
-const CACHE = 'meal-plan-v3';
+const CACHE = 'meal-plan-v4';
 const FILES = ['./', './index.html', './styles.css', './app.js', './rules.js', './db.js', './manifest.webmanifest',
   './icons/icon-192.png', './icons/icon-512.png', './icons/apple-touch-icon.png'];
 

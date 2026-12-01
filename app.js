@@ -31,7 +31,7 @@ function toast(msg) {
   toast.timer = setTimeout(() => (t.hidden = true), 2600);
 }
 function freshState() {
-  return { version: 2, settings: { ...DEFAULT_SETTINGS }, types: structuredClone(R.DEFAULT_TYPES), meals: [], taskStatus: {}, shopping: {}, push: { ...DEFAULT_PUSH } };
+  return { version: 2, typesVersion: R.TYPES_VERSION, settings: { ...DEFAULT_SETTINGS }, types: structuredClone(R.DEFAULT_TYPES), meals: [], taskStatus: {}, shopping: {}, push: { ...DEFAULT_PUSH } };
 }
 // Version 1 had recipes; each old meal becomes one item whose note is the old meal name.
 function oldMealToItems(m) {
@@ -44,10 +44,15 @@ function oldMealToItems(m) {
 }
 function migrate(s) {
   const v1 = !s.version || s.version < 2;
+  let types = Array.isArray(s.types) && s.types.length ? s.types : structuredClone(R.DEFAULT_TYPES);
+  if ((s.typesVersion || 1) < R.TYPES_VERSION) {  // add new default types this phone hasn't seen yet
+    for (const t of R.DEFAULT_TYPES) if (!types.some(x => x.id === t.id || x.name === t.name)) types.push(structuredClone(t));
+  }
   return {
     version: 2,
+    typesVersion: R.TYPES_VERSION,
     settings: { ...DEFAULT_SETTINGS, ...(s.settings || {}) },
-    types: Array.isArray(s.types) && s.types.length ? s.types : structuredClone(R.DEFAULT_TYPES),
+    types,
     meals: (Array.isArray(s.meals) ? s.meals : []).map(m => (Array.isArray(m.items) ? m : {
       id: m.id, date: m.date, time: m.time, items: oldMealToItems(m),
     })),
