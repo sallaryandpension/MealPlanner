@@ -3,16 +3,15 @@ import * as R from './rules.js';
 
 const main = document.getElementById('main');
 const dlg = document.getElementById('dlg');
-const TITLES = { week: 'תכנון ארוחות', prep: 'לו״ז הכנות', shop: 'רשימת קניות', recipes: 'מתכונים', settings: 'הגדרות' };
+const TITLES = { week: 'תכנון ארוחות', prep: 'לו״ז הכנות', shop: 'רשימת קניות', settings: 'הגדרות' };
 const DEFAULT_SETTINGS = { dinnerTime: '19:00', lunchTime: '13:00', quietStart: '23:00', quietEnd: '07:00', planningDay: 6, planningTime: '20:00' };
 const DEFAULT_PUSH = { serverUrl: '', deviceKey: '', vapidKey: '', enabled: false, lastSync: 0, lastError: '', pending: null };
 let state, view = 'week', weekOffset = 0, saveTimer, syncTimer;
 
 // ---------- helpers ----------
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const icon = cat => (R.CATS[cat] || R.CATS.other).icon;
-const byName = (a, b) => a.name.localeCompare(b.name, 'he');
-const recipeById = id => state.recipes.find(r => r.id === id);
+const icon = cat => (R.ACTIONS[cat] || R.ACTIONS.none).icon;
+const typeById = id => state.types.find(t => t.id === id);
 const curWeek = () => R.addDays(R.weekStart(new Date()), weekOffset * 7);
 
 function persist() {
@@ -32,15 +31,27 @@ function toast(msg) {
   toast.timer = setTimeout(() => (t.hidden = true), 2600);
 }
 function freshState() {
-  return { version: 1, settings: { ...DEFAULT_SETTINGS }, recipes: structuredClone(R.STARTER_RECIPES), meals: [], taskStatus: {}, shopping: {}, push: { ...DEFAULT_PUSH } };
+  return { version: 2, settings: { ...DEFAULT_SETTINGS }, types: structuredClone(R.DEFAULT_TYPES), meals: [], taskStatus: {}, shopping: {}, push: { ...DEFAULT_PUSH } };
+}
+// Version 1 had recipes; each old meal becomes one item whose note is the old meal name.
+function oldMealToItems(m) {
+  const n = m.name || '';
+  const typeId = /דג|סלמון|אמנון|בקלה|לברק|דניס|מושט/.test(n) ? 't-fish'
+    : /עוף|שניצל|חזה|כרעי|פרגיות|כנפיים|שוקיים/.test(n) ? 't-chicken'
+    : /בשר|טחון|קציצות|בולונז|המבורגר|סטייק|צלי|אסאדו/.test(n) ? 't-beef' : '';
+  const frozen = !Object.values(m.frozen || {}).includes(false);
+  return [{ id: R.uid(), typeId, note: n, frozen }];
 }
 function migrate(s) {
+  const v1 = !s.version || s.version < 2;
   return {
-    version: 1,
+    version: 2,
     settings: { ...DEFAULT_SETTINGS, ...(s.settings || {}) },
-    recipes: Array.isArray(s.recipes) ? s.recipes : [],
-    meals: Array.isArray(s.meals) ? s.meals : [],
-    taskStatus: s.taskStatus || {},
+    types: Array.isArray(s.types) && s.types.length ? s.types : structuredClone(R.DEFAULT_TYPES),
+    meals: (Array.isArray(s.meals) ? s.meals : []).map(m => (Array.isArray(m.items) ? m : {
+      id: m.id, date: m.date, time: m.time, items: oldMealToItems(m),
+    })),
+    taskStatus: v1 ? {} : s.taskStatus || {},
     shopping: s.shopping || {},
     push: { ...DEFAULT_PUSH, ...(s.push || {}) },
   };
@@ -60,7 +71,7 @@ function decorate(t, meal) {
   }
   return { ...t, fireAt, status, meal };
 }
-const tasksForMeal = m => R.computeMealTasks(m, recipeById(m.recipeId), state.settings).map(t => decorate(t, m));
+const tasksForMeal = m => R.computeMealTasks(m, state.types, state.settings).map(t => decorate(t, m));
 const allTasks = () => state.meals.flatMap(tasksForMeal);
 function mealsInWeek(ws) {
   const a = R.ymd(ws), b = R.ymd(R.addDays(ws, 7));
@@ -96,7 +107,7 @@ function taskRow(t) {
     <div class="t-when">${when(t.fireAt)}</div>
     <div class="t-body">
       <div class="t-title">${icon(t.cat)} ${esc(t.title)}</div>
-      <div class="t-sub">לארוחת ${esc(t.meal.name)} · ${R.DAYS[t.mealAt.getDay()]} ${R.fmtHM(t.mealAt)}${notes ? ' · ' + notes : ''}</div>
+      <div class="t-sub">לארוחה של ${R.DAYS[t.mealAt.getDay()]} ${R.fmtHM(t.mealAt)}${notes ? ' · ' + notes : ''}</div>
     </div>
     <div class="t-act">${btns}</div>
   </div>`;
@@ -127,14 +138,15 @@ function viewWeek() {
   return html;
 }
 function mealCard(m) {
+  const items = (m.items || []).map(i => {
+    const t = typeById(i.typeId);
+    const frozen = t?.action === 'thaw' && i.frozen !== false ? ' <span class="badge">קפוא</span>' : '';
+    return `<span class="m-item">${t?.icon || '🍽️'} <b>${esc(t?.name || '')}</b>${i.note ? `${t ? ' – ' : ''}${esc(i.note)}` : ''}${frozen}</span>`;
+  }).join('');
   const chips = tasksForMeal(m).map(t => `<span class="chip ${t.status}">${icon(t.cat)} ${when(t.fireAt)}</span>`).join('');
   return `<button class="meal" data-act="edit-meal" data-id="${m.id}">
     <span class="m-time">${esc(m.time)}</span>
-    <span class="m-body">
-      <span class="m-name">${esc(m.name)}</span>
-      <span class="m-sub">${m.slot === 'lunch' ? 'צהריים' : 'ערב'} · ${m.servings} מנות${m.recipeId ? '' : ' · בלי מתכון'}</span>
-      ${chips ? `<span class="chips">${chips}</span>` : ''}
-    </span>
+    <span class="m-body">${items}${chips ? `<span class="chips">${chips}</span>` : ''}</span>
   </button>`;
 }
 
@@ -156,43 +168,31 @@ function viewPrep() {
   return html;
 }
 
+// Shopping list: everything planned this week that is not already in the freezer, plus items added by hand.
 function shopData(ws) {
   const key = R.ymd(ws);
   const sh = state.shopping[key] || { checked: {}, extra: [] };
-  const map = new Map();
-  let freeMeals = 0;
+  const items = [];
   for (const m of mealsInWeek(ws)) {
-    const r = recipeById(m.recipeId);
-    if (!r) { freeMeals++; continue; }
-    const scale = (m.servings || r.servings || 1) / (r.servings || 1);
-    for (const ing of r.ingredients) {
-      if (!ing.name?.trim()) continue;
-      if (R.matchRule(ing.name)?.frozenOnly) {
-        const o = m.frozen?.[ing.name];
-        if (o === undefined ? ing.frozen !== false : o) continue; // already in my freezer
-      }
-      const k =ing.name.trim() + '|' + (ing.unit || '');
-      let e = map.get(k);
-      if (!e) { e = { key: k, name: ing.name.trim(), unit: ing.unit || '', qty: 0, aisle: ing.aisle || R.guessAisle(ing.name) }; map.set(k, e); }
-      if (ing.qty) e.qty += Number(ing.qty) * scale;
+    for (const i of m.items || []) {
+      const t = typeById(i.typeId);
+      if (t?.action === 'thaw' && i.frozen !== false) continue; // already in my freezer
+      const name = R.itemLabel(i, t);
+      items.push({ key: `m:${m.id}:${i.id}`, name, sub: `${R.DAYS[R.parseYmd(m.date).getDay()]}`, aisle: R.guessAisle(t?.name || name) });
     }
   }
-  for (const x of sh.extra || []) {
-    map.set('x:' + x.id, { key: 'x:' + x.id, name: x.name, unit: '', qty: 0, aisle: R.guessAisle(x.name), extra: x.id });
-  }
-  const items = [...map.values()];
+  for (const x of sh.extra || []) items.push({ key: 'x:' + x.id, name: x.name, aisle: R.guessAisle(x.name), extra: x.id });
   items.forEach(i => (i.checked = !!sh.checked?.[i.key]));
-  return { key, items, freeMeals };
+  return { key, items };
 }
-const qtyText = i => (i.qty ? `${R.fmtQty(i.qty)} ${i.unit}`.trim() : '');
 function viewShop() {
   const ws = curWeek();
-  const { items, freeMeals } = shopData(ws);
+  const { items } = shopData(ws);
   let html = weekNav(ws) + `<form id="shopAdd" class="inline-form">
     <input name="item" placeholder="להוסיף פריט לרשימה…" autocomplete="off">
     <button class="btn primary">הוספה</button></form>`;
   if (!items.length) {
-    html += `<p class="empty">הרשימה ריקה. היא נבנית אוטומטית מהמתכונים של הארוחות בשבוע.</p>`;
+    html += `<p class="empty">הרשימה ריקה.<br>מה שמתוכנן לשבוע ולא מסומן "קפוא" נכנס לכאן אוטומטית, ואפשר להוסיף פריטים ידנית.</p>`;
   } else {
     for (const aisle of R.AISLES) {
       const list = items.filter(i => i.aisle === aisle).sort((a, b) => a.checked - b.checked || a.name.localeCompare(b.name, 'he'));
@@ -200,40 +200,39 @@ function viewShop() {
       html += `<section class="card shop"><h3>${aisle}</h3>${list.map(i => `
         <div class="shop-row${i.checked ? ' checked' : ''}">
           <label class="check"><input type="checkbox" data-shop-key="${esc(i.key)}"${i.checked ? ' checked' : ''}>
-            <span class="s-name">${esc(i.name)}</span> <span class="s-qty">${esc(qtyText(i))}</span></label>
+            <span class="s-name">${esc(i.name)}</span>${i.sub ? ` <span class="s-qty">${esc(i.sub)}</span>` : ''}</label>
           ${i.extra ? `<button class="icon-btn small" data-act="shop-del-extra" data-id="${i.extra}" aria-label="הסרה">✕</button>` : ''}
         </div>`).join('')}</section>`;
     }
     html += `<div class="actions"><button class="btn primary" data-act="shop-share">שיתוף (וואטסאפ)</button>
       <button class="btn ghost" data-act="shop-clear">ניקוי מה שסומן</button></div>`;
   }
-  html += `<p class="muted note">מצרכים שסומנו כ"קפוא" לא נכנסים לרשימה – הם כבר במקפיא.</p>`;
-  if (freeMeals) html += `<p class="muted note">${freeMeals} ארוחות בלי מתכון לא נכנסו לרשימה.</p>`;
+  html += `<p class="muted note">מה שמסומן "קפוא" לא נכנס לרשימה – הוא כבר במקפיא.</p>`;
   return html;
 }
 
-function viewRecipes() {
-  const list = state.recipes.slice().sort(byName).map(r => {
-    const hints = [...new Set([
-      ...r.ingredients.map(i => R.matchRule(i.name)?.cat).filter(Boolean),
-      ...(r.prep || []).map(p => p.cat || 'other'),
-    ])].map(icon).join(' ');
-    return `<button class="recipe" data-act="edit-recipe" data-id="${r.id}" data-name="${esc(r.name)}">
-      <span class="m-name">${esc(r.name)}</span>
-      <span class="m-sub">${r.servings} מנות · ${r.ingredients.length} מצרכים ${hints}</span></button>`;
-  }).join('');
-  return `<div class="inline-form"><input id="rsearch" type="search" placeholder="חיפוש מתכון…">
-    <button class="btn primary" data-act="new-recipe">+ מתכון</button></div>
-    <div id="rlist">${list || '<p class="empty">אין עדיין מתכונים.</p>'}</div>`;
+function typeRow(t = {}) {
+  const actOpts = Object.entries(R.ACTIONS).map(([k, a]) => `<option value="${k}"${k === (t.action || 'thaw') ? ' selected' : ''}>${a.label}</option>`).join('');
+  return `<div class="type-row" data-type-id="${esc(t.id || R.uid())}">
+    <input class="ty-icon" value="${esc(t.icon || '🍽️')}" aria-label="סמל" maxlength="4">
+    <input class="ty-name" value="${esc(t.name)}" placeholder="למשל: הודו" aria-label="שם">
+    <button type="button" class="icon-btn small" data-act="del-row" aria-label="הסרה">✕</button>
+    <select class="ty-action" aria-label="הכנה">${actOpts}</select>
+    <label class="ty-hours"><input type="number" class="ty-h" min="0" step="1" inputmode="numeric" value="${t.hours ?? 24}"> ש׳ לפני</label>
+  </div>`;
 }
-
 function viewSettings() {
   const s = state.settings;
   const dayOpts = R.DAYS.map((d, i) => `<option value="${i}"${Number(s.planningDay) === i ? ' selected' : ''}>${d}</option>`).join('');
   return `<section class="card form">
+      <h2>סוגי מנות</h2>
+      <p class="muted">מה אפשר לבחור בכל ארוחה, ומתי להזכיר. למשל בשר: הפשרה 24 שעות לפני.</p>
+      <div id="types">${state.types.map(typeRow).join('')}</div>
+      <button class="btn small" data-act="add-type">+ סוג</button>
+    </section>
+    <section class="card form">
       <h2>זמנים</h2>
-      <label>שעת ארוחת ערב<input type="time" data-setting="dinnerTime" value="${s.dinnerTime}"></label>
-      <label>שעת ארוחת צהריים<input type="time" data-setting="lunchTime" value="${s.lunchTime}"></label>
+      <label>שעת ארוחה רגילה<input type="time" data-setting="dinnerTime" value="${s.dinnerTime}"></label>
       <div class="row2"><label>יום תכנון שבועי<select data-setting="planningDay">${dayOpts}</select></label>
       <label>בשעה<input type="time" data-setting="planningTime" value="${s.planningTime}"></label></div>
       <div class="row2"><label>שעות שקט מ־<input type="time" data-setting="quietStart" value="${s.quietStart}"></label>
@@ -251,14 +250,26 @@ function viewSettings() {
     </section>
     <section class="card form">
       <h2>בטיחות מזון</h2>
-      <p class="muted">הזמנים מבוססים על הפשרה במקרר, לא על השיש. מומלץ לבדוק אותם מול הנחיות משרד הבריאות.</p>
+      <p class="muted">הזמנים מבוססים על הפשרה במקרר, לא על השיש. נתח גדול (צלי, עוף שלם) צריך יותר זמן. מומלץ לבדוק מול הנחיות משרד הבריאות.</p>
     </section>
     <section class="card form">
       <button class="btn danger ghost" data-act="reset">מחיקת כל הנתונים</button>
     </section>`;
 }
+function saveTypes() {
+  const rows = [...document.querySelectorAll('#types .type-row')];
+  state.types = rows.map(r => ({
+    id: r.dataset.typeId,
+    icon: r.querySelector('.ty-icon').value.trim() || '🍽️',
+    name: r.querySelector('.ty-name').value.trim(),
+    action: r.querySelector('.ty-action').value,
+    hours: Math.max(0, Number(r.querySelector('.ty-h').value) || 0),
+  })).filter(t => t.name);
+  save();
+  toast('נשמר');
+}
 
-const VIEWS = { week: viewWeek, prep: viewPrep, shop: viewShop, recipes: viewRecipes, settings: viewSettings };
+const VIEWS = { week: viewWeek, prep: viewPrep, shop: viewShop, settings: viewSettings };
 function render() {
   main.innerHTML = VIEWS[view]();
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
@@ -381,7 +392,7 @@ function buildReminders() {
       id: t.id,
       fireAt: t.fireAt.getTime(),
       title: `${icon(t.cat)} ${t.title}`,
-      body: `לארוחת ${t.meal.name} · ${R.DAYS[t.mealAt.getDay()]} ${R.fmtHM(t.mealAt)}`,
+      body: `לארוחה של ${R.DAYS[t.mealAt.getDay()]} ${R.fmtHM(t.mealAt)}`,
       url: './?task=' + encodeURIComponent(t.id),
     }));
   const plan = nextPlanningTime();
@@ -422,24 +433,32 @@ async function pushSync() {
 }
 
 // ---------- meal dialog ----------
+function itemRow(i) {
+  const t = typeById(i.typeId);
+  return `<div class="item-row" data-item-id="${esc(i.id)}" data-type-id="${esc(i.typeId)}">
+    <span class="ir-name">${t?.icon || '🍽️'} ${esc(t?.name || 'אחר')}</span>
+    <input class="ir-note" value="${esc(i.note)}" placeholder="הערה, למשל: המבורגר">
+    ${t?.action === 'thaw' ? `<label class="check ir-frz"><input type="checkbox" class="ir-frozen"${i.frozen !== false ? ' checked' : ''}> קפוא</label>` : '<span></span>'}
+    <button type="button" class="icon-btn small" data-act="del-row" aria-label="הסרה">✕</button>
+  </div>`;
+}
 function openMeal(id, date) {
   const m = id ? structuredClone(state.meals.find(x => x.id === id))
-    : { id: null, date, slot: 'dinner', time: state.settings.dinnerTime, recipeId: '', name: '', servings: 4, frozen: {} };
+    : { id: null, date, time: state.settings.dinnerTime, items: [] };
   if (!m) return;
-  const opts = state.recipes.slice().sort(byName)
-    .map(r => `<option value="${r.id}"${r.id === m.recipeId ? ' selected' : ''}>${esc(r.name)}</option>`).join('');
+  const chips = state.types.map(t =>
+    `<button type="button" class="type-chip" data-act="add-item" data-type="${esc(t.id)}">${t.icon} ${esc(t.name)} +</button>`).join('');
   dlg.innerHTML = `<form class="sheet" id="mealForm">
     <header class="sheet-h"><h2>${id ? 'עריכת ארוחה' : 'ארוחה חדשה'}</h2>
       <button type="button" class="icon-btn" data-act="close" aria-label="סגירה">✕</button></header>
-    <label>מה מבשלים?<select name="recipeId"><option value="">אחר – כתיבה חופשית</option>${opts}</select></label>
-    <label class="free"${m.recipeId ? ' hidden' : ''}>שם הארוחה<input name="mealName" value="${esc(m.recipeId ? '' : m.name)}" placeholder="למשל: שניצל עוף"></label>
-    <div class="row3">
+    <div class="row2">
       <label>תאריך<input type="date" name="date" value="${m.date}" required></label>
-      <label>ארוחה<select name="slot"><option value="dinner">ערב</option><option value="lunch"${m.slot === 'lunch' ? ' selected' : ''}>צהריים</option></select></label>
       <label>שעה<input type="time" name="time" value="${m.time}" required></label>
     </div>
-    <label>מנות<input type="number" name="servings" min="1" max="60" inputmode="numeric" value="${m.servings}"></label>
-    <fieldset class="frz" id="frz" hidden></fieldset>
+    <h3>מה מבשלים?</h3>
+    <div class="type-chips">${chips}</div>
+    <div id="items">${(m.items || []).map(itemRow).join('')}</div>
+    <p class="muted items-empty"${m.items?.length ? ' hidden' : ''}>לוחצים על סוג כדי להוסיף אותו. אפשר כמה.</p>
     <div class="preview" id="pv"></div>
     <footer class="sheet-f">
       ${id ? '<button type="button" class="btn danger ghost" data-act="meal-delete">מחיקה</button>' : ''}
@@ -448,68 +467,45 @@ function openMeal(id, date) {
   </form>`;
   dlg.dataset.mealId = id || '';
   const f = document.getElementById('mealForm');
-  renderFrozen(f, m.frozen || {});
   updatePreview(f);
-  f.addEventListener('change', e => {
-    const n = e.target.name;
-    if (n === 'recipeId') {
-      const r = recipeById(e.target.value);
-      f.querySelector('.free').hidden = !!r;
-      if (r) f.elements.servings.value = r.servings;
-      renderFrozen(f, {});
-    }
-    if (n === 'mealName') renderFrozen(f, readFrozen(f));
-    if (n === 'slot') f.elements.time.value = e.target.value === 'lunch' ? state.settings.lunchTime : state.settings.dinnerTime;
-    updatePreview(f);
-  });
   f.addEventListener('input', () => updatePreview(f));
+  f.addEventListener('change', () => updatePreview(f));
   f.addEventListener('submit', e => { e.preventDefault(); saveMeal(f); });
   dlg.showModal();
 }
-function readFrozen(f) {
-  const o = {};
-  f.querySelectorAll('#frz input[type=checkbox]').forEach(c => (o[c.dataset.name] = c.checked));
-  return o;
-}
 function readMeal(f) {
-  const g = n => f.elements[n].value;
-  const r = recipeById(g('recipeId'));
   return {
     id: dlg.dataset.mealId || 'preview',
-    date: g('date'), slot: g('slot'), time: g('time') || state.settings.dinnerTime,
-    recipeId: r ? r.id : '', name: r ? r.name : g('mealName').trim(),
-    servings: Math.max(1, Number(g('servings')) || 1),
-    frozen: readFrozen(f),
+    date: f.elements.date.value,
+    time: f.elements.time.value || state.settings.dinnerTime,
+    items: [...f.querySelectorAll('.item-row')].map(r => {
+      const cb = r.querySelector('.ir-frozen');
+      return { id: r.dataset.itemId, typeId: r.dataset.typeId, note: r.querySelector('.ir-note').value.trim(), frozen: cb ? cb.checked : false };
+    }),
   };
-}
-function renderFrozen(f, prev) {
-  const m = readMeal(f);
-  const items = R.freezables(m, recipeById(m.recipeId));
-  const fs = f.querySelector('#frz');
-  fs.hidden = !items.length;
-  fs.innerHTML = items.length ? `<legend>מה קפוא אצלך?</legend>` + items.map(i =>
-    `<label class="check"><input type="checkbox" data-name="${esc(i.name)}"${(prev[i.name] ?? i.frozen) ? ' checked' : ''}> ${esc(i.name)} קפוא</label>`).join('') : '';
 }
 function updatePreview(f) {
   const pv = f.querySelector('#pv');
   const m = readMeal(f);
-  if (!m.date) { pv.innerHTML = ''; return; }
-  const tasks = R.computeMealTasks(m, recipeById(m.recipeId), state.settings);
+  f.querySelector('.items-empty').hidden = m.items.length > 0;
+  if (!m.date || !m.items.length) { pv.hidden = true; return; }
+  pv.hidden = false;
+  const tasks = R.computeMealTasks(m, state.types, state.settings);
   const now = new Date();
   pv.innerHTML = tasks.length ? `<h3>תזכורות שייווצרו</h3>` + tasks.map(t => {
     const late = t.fireAt < now && t.mealAt > now;
-    const warn = t.cat === 'thaw' ? 'אין מספיק זמן להפשרה בטוחה במקרר. כדאי להחליף ארוחה או יום.' : 'הזמן להכנה הזו כבר עבר.';
+    const warn = t.cat === 'thaw' ? 'אין מספיק זמן להפשרה בטוחה במקרר. כדאי להחליף יום או לבחור משהו לא קפוא.' : 'הזמן להכנה הזו כבר עבר.';
     return `<div class="pv-row${late ? ' warn' : ''}">${icon(t.cat)} <b>${when(t.fireAt)} ${R.fmtDM(t.fireAt)}</b> – ${esc(t.title)}
       ${t.adjusted ? '<span class="muted">(הוקדם בגלל שעות שקט)</span>' : ''}
       ${late ? `<div class="warn-txt">⚠️ ${warn}</div>` : ''}</div>`;
-  }).join('') : `<p class="muted">אין הכנות מיוחדות לארוחה הזו.</p>`;
+  }).join('') : `<p class="muted">אין צורך בהכנה מראש.</p>`;
 }
 function clearStatuses(mealId) {
   for (const k of Object.keys(state.taskStatus)) if (k.startsWith(mealId + '|')) delete state.taskStatus[k];
 }
 function saveMeal(f) {
   const m = readMeal(f);
-  if (!m.name) { toast('צריך לבחור מתכון או לכתוב שם'); return; }
+  if (!m.items.length) { toast('בוחרים לפחות סוג אחד (בשר, עוף, דגים…)'); return; }
   if (dlg.dataset.mealId) {
     const i = state.meals.findIndex(x => x.id === m.id);
     const old = state.meals[i];
@@ -523,90 +519,6 @@ function saveMeal(f) {
   dlg.close();
   render();
   toast('הארוחה נשמרה');
-}
-
-// ---------- recipe dialog ----------
-const catOpts = sel => Object.entries(R.CATS).map(([k, v]) => `<option value="${k}"${k === sel ? ' selected' : ''}>${v.icon} ${v.label}</option>`).join('');
-function ingRow(i = {}) {
-  const rule = R.matchRule(i.name);
-  return `<div class="ing-row">
-    <input class="i-name" placeholder="מצרך" value="${esc(i.name)}">
-    <input class="i-qty" type="number" step="any" min="0" inputmode="decimal" placeholder="כמות" value="${i.qty ?? ''}">
-    <select class="i-unit">${R.UNITS.map(u => `<option value="${u}"${u === (i.unit || '') ? ' selected' : ''}>${u || '—'}</option>`).join('')}</select>
-    <select class="i-aisle"><option value="">מחלקה: אוטומטית</option>${R.AISLES.map(a => `<option${a === i.aisle ? ' selected' : ''}>${a}</option>`).join('')}</select>
-    <label class="check i-frz"${rule?.frozenOnly ? '' : ' hidden'}><input type="checkbox" class="i-frozen"${i.frozen !== false ? ' checked' : ''}> בד״כ קפוא</label>
-    <span class="i-hint muted">${esc(R.ruleHint(i))}</span>
-    <button type="button" class="icon-btn small" data-act="del-row" aria-label="הסרה">✕</button>
-  </div>`;
-}
-function prepRow(p = {}) {
-  return `<div class="prep-row">
-    <input class="p-title" placeholder="למשל: להכין מרינדה" value="${esc(p.title)}">
-    <label class="p-hours"><input type="number" class="p-h" min="0" step="0.5" inputmode="decimal" value="${p.hours ?? ''}"> ש׳ לפני</label>
-    <select class="p-cat">${catOpts(p.cat || 'other')}</select>
-    <button type="button" class="icon-btn small" data-act="del-row" aria-label="הסרה">✕</button>
-  </div>`;
-}
-function openRecipe(id) {
-  const r = id ? recipeById(id) : { name: '', servings: 4, ingredients: [{}, {}, {}], prep: [], notes: '' };
-  dlg.innerHTML = `<form class="sheet" id="recipeForm">
-    <header class="sheet-h"><h2>${id ? 'עריכת מתכון' : 'מתכון חדש'}</h2>
-      <button type="button" class="icon-btn" data-act="close" aria-label="סגירה">✕</button></header>
-    <div class="row2"><label>שם<input name="rname" value="${esc(r.name)}" required></label>
-      <label>מנות<input type="number" name="servings" min="1" inputmode="numeric" value="${r.servings}"></label></div>
-    <h3>מצרכים</h3>
-    <p class="muted">הפשרה והשריה נוספות אוטומטית לפי שם המצרך (למשל "חזה עוף", "בשר טחון", "גרגרי חומוס").</p>
-    <div id="ings">${r.ingredients.map(ingRow).join('')}</div>
-    <button type="button" class="btn small" data-act="add-ing">+ מצרך</button>
-    <h3>הכנות נוספות</h3>
-    <div id="preps">${(r.prep || []).map(prepRow).join('')}</div>
-    <button type="button" class="btn small" data-act="add-prep">+ הכנה</button>
-    <label>הערות<textarea name="notes" rows="3">${esc(r.notes)}</textarea></label>
-    <footer class="sheet-f">
-      ${id ? '<button type="button" class="btn danger ghost" data-act="recipe-delete">מחיקה</button>' : ''}
-      <button type="submit" class="btn primary">שמירה</button>
-    </footer>
-  </form>`;
-  dlg.dataset.recipeId = id || '';
-  const f = document.getElementById('recipeForm');
-  f.addEventListener('input', e => {
-    const row = e.target.closest('.ing-row');
-    if (!row) return;
-    const ing = { name: row.querySelector('.i-name').value, qty: row.querySelector('.i-qty').value, unit: row.querySelector('.i-unit').value };
-    row.querySelector('.i-hint').textContent = R.ruleHint(ing);
-    row.querySelector('.i-frz').hidden = !R.matchRule(ing.name)?.frozenOnly;
-  });
-  f.addEventListener('submit', e => { e.preventDefault(); saveRecipe(f); });
-  dlg.showModal();
-}
-function saveRecipe(f) {
-  const name = f.elements.rname.value.trim();
-  if (!name) { toast('צריך שם למתכון'); return; }
-  const ingredients = [...f.querySelectorAll('.ing-row')].map(row => {
-    const ing = {
-      name: row.querySelector('.i-name').value.trim(),
-      qty: Number(row.querySelector('.i-qty').value) || 0,
-      unit: row.querySelector('.i-unit').value,
-    };
-    const aisle = row.querySelector('.i-aisle').value;
-    if (aisle) ing.aisle = aisle;
-    if (!row.querySelector('.i-frozen').checked) ing.frozen = false;
-    return ing;
-  }).filter(i => i.name);
-  const prep = [...f.querySelectorAll('.prep-row')].map(row => ({
-    title: row.querySelector('.p-title').value.trim(),
-    hours: Number(row.querySelector('.p-h').value) || 0,
-    cat: row.querySelector('.p-cat').value,
-  })).filter(p => p.title && p.hours > 0);
-  const id = dlg.dataset.recipeId || R.uid();
-  const recipe = { id, name, servings: Math.max(1, Number(f.elements.servings.value) || 1), ingredients, prep, notes: f.elements.notes.value };
-  const i = state.recipes.findIndex(r => r.id === id);
-  if (i >= 0) state.recipes[i] = recipe; else state.recipes.push(recipe);
-  state.meals.forEach(m => { if (m.recipeId === id) m.name = name; });
-  save();
-  dlg.close();
-  render();
-  toast('המתכון נשמר');
 }
 
 // ---------- backup ----------
@@ -629,8 +541,8 @@ async function importBackup(file) {
   if (!file) return;
   try {
     const data = JSON.parse(await file.text());
-    if (!Array.isArray(data.recipes) || !Array.isArray(data.meals)) throw new Error('הקובץ לא נראה כמו גיבוי של האפליקציה');
-    if (!confirm(`לשחזר ${data.recipes.length} מתכונים ו-${data.meals.length} ארוחות? הנתונים הנוכחיים יוחלפו.`)) return;
+    if (!Array.isArray(data.meals)) throw new Error('הקובץ לא נראה כמו גיבוי של האפליקציה');
+    if (!confirm(`לשחזר ${data.meals.length} ארוחות? הנתונים הנוכחיים יוחלפו.`)) return;
     state = migrate(data);
     await saveState(state);
     render();
@@ -648,6 +560,11 @@ const ACTIONS = {
   'add-meal': b => openMeal(null, b.dataset.date),
   'edit-meal': b => openMeal(b.dataset.id),
   'close': () => dlg.close(),
+  'add-item': b => {
+    document.getElementById('items').insertAdjacentHTML('beforeend', itemRow({ id: R.uid(), typeId: b.dataset.type, note: '', frozen: true }));
+    document.querySelector('#items .item-row:last-child .ir-note').focus();
+    updatePreview(document.getElementById('mealForm'));
+  },
   'meal-delete': () => {
     const id = dlg.dataset.mealId;
     if (!confirm('למחוק את הארוחה?')) return;
@@ -669,15 +586,14 @@ const ACTIONS = {
     const lines = [`🛒 רשימת קניות – שבוע ${R.fmtDM(curWeek())}`];
     for (const aisle of R.AISLES) {
       const list = items.filter(i => i.aisle === aisle && !i.checked);
-      if (list.length) lines.push('', `*${aisle}*`, ...list.map(i => `• ${i.name} ${qtyText(i)}`.trim()));
+      if (list.length) lines.push('', `*${aisle}*`, ...list.map(i => `• ${i.name}`));
     }
     const text = lines.join('\n');
     if (navigator.share) { try { await navigator.share({ text }); } catch { /* cancelled */ } }
     else window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank');
   },
   'shop-clear': () => {
-    const key = R.ymd(curWeek());
-    const sh = state.shopping[key];
+    const sh = state.shopping[R.ymd(curWeek())];
     if (!sh) return;
     const checkedExtra = new Set(Object.keys(sh.checked).filter(k => k.startsWith('x:')).map(k => k.slice(2)));
     sh.extra = (sh.extra || []).filter(x => !checkedExtra.has(x.id));
@@ -690,18 +606,19 @@ const ACTIONS = {
     delete sh.checked['x:' + b.dataset.id];
     save(); render();
   },
-  'new-recipe': () => openRecipe(null),
-  'edit-recipe': b => openRecipe(b.dataset.id),
-  'add-ing': () => { document.getElementById('ings').insertAdjacentHTML('beforeend', ingRow()); document.querySelector('#ings .ing-row:last-child .i-name').focus(); },
-  'add-prep': () => { document.getElementById('preps').insertAdjacentHTML('beforeend', prepRow()); document.querySelector('#preps .prep-row:last-child .p-title').focus(); },
-  'del-row': b => b.closest('.ing-row, .prep-row').remove(),
-  'recipe-delete': () => {
-    const id = dlg.dataset.recipeId;
-    const used = state.meals.filter(m => m.recipeId === id).length;
-    if (!confirm(used ? `המתכון משמש ב-${used} ארוחות. הן יישארו ביומן בלי מתכון. למחוק?` : 'למחוק את המתכון?')) return;
-    state.recipes = state.recipes.filter(r => r.id !== id);
-    state.meals.forEach(m => { if (m.recipeId === id) m.recipeId = ''; });
-    save(); dlg.close(); render();
+  'add-type': () => {
+    document.getElementById('types').insertAdjacentHTML('beforeend', typeRow({}));
+    document.querySelector('#types .type-row:last-child .ty-name').focus();
+  },
+  'del-row': b => {
+    const row = b.closest('.item-row, .type-row');
+    const inTypes = !!row.closest('#types');
+    if (inTypes && state.meals.some(m => m.items?.some(i => i.typeId === row.dataset.typeId))
+      && !confirm('הסוג הזה משמש בארוחות שכבר תוכננו. להסיר אותו?')) return;
+    row.remove();
+    if (inTypes) saveTypes();
+    const f = document.getElementById('mealForm');
+    if (f && dlg.open) updatePreview(f);
   },
   'push-on': () => enablePush(),
   'push-test': async () => {
@@ -725,7 +642,7 @@ const ACTIONS = {
   'export': exportBackup,
   'import': () => document.getElementById('importFile').click(),
   'reset': async () => {
-    if (!confirm('למחוק את כל המתכונים, הארוחות וההגדרות? אי אפשר לבטל.')) return;
+    if (!confirm('למחוק את כל הארוחות וההגדרות? אי אפשר לבטל.')) return;
     state = freshState();
     await saveState(state);
     weekOffset = 0; view = 'week'; render();
@@ -745,6 +662,8 @@ document.addEventListener('change', e => {
     const sh = state.shopping[R.ymd(curWeek())] ||= { checked: {}, extra: [] };
     if (t.checked) sh.checked[t.dataset.shopKey] = true; else delete sh.checked[t.dataset.shopKey];
     save(); render();
+  } else if (t.closest('#types')) {
+    saveTypes();
   } else if (t.dataset.setting) {
     state.settings[t.dataset.setting] = t.dataset.setting === 'planningDay' ? Number(t.value) : t.value;
     save(); toast('נשמר');
@@ -766,17 +685,12 @@ document.addEventListener('submit', e => {
   save(); render();
   document.querySelector('#shopAdd input').focus();
 });
-document.addEventListener('input', e => {
-  if (e.target.id !== 'rsearch') return;
-  const q = e.target.value.trim();
-  document.querySelectorAll('#rlist .recipe').forEach(b => (b.hidden = !!q && !b.dataset.name.includes(q)));
-});
 dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
 
 // ---------- start ----------
 async function init() {
   try { state = await loadState(); } catch (e) { console.error(e); }
-  if (state) state = migrate(state);
+  if (state) { state = migrate(state); persist(); }
   else { state = freshState(); await saveState(state).catch(console.error); }
   const focusTask = openFromLink();
   render();
