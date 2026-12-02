@@ -214,6 +214,14 @@ main { overflow-x: hidden; }
 .ty-hours input { width: 64px; margin: 0; }
 #types + .btn { margin-top: 10px; }
 
+.login { margin-top: 12px; }
+.login .segs { margin-bottom: 14px; }
+.login .seg input:disabled + span { color: var(--muted); background: var(--bg); }
+.lbl { font-size: 14px; color: var(--muted); margin: 0 0 6px; }
+.btn.wide { width: 100%; padding: 12px; font-size: 17px; }
+.login .err { min-height: 1.4em; margin: 10px 0 0; }
+.phrase-row { display: grid; grid-template-columns: 1fr 30px; gap: 6px; align-items: center; padding: 6px 0; }
+#phrases + .btn { margin-top: 8px; }
 .steps { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }
 .steps li { display: flex; gap: 8px; align-items: flex-start; font-size: 15px; }
 .st-mark { font-weight: 700; min-width: 18px; text-align: center; }

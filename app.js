@@ -2,28 +2,32 @@ import { loadState, saveState } from './db.js';
 import * as R from './rules.js';
 
 // Shown at the bottom of Settings, to check that the phone loaded the latest version. Bump on every release.
-const APP_VERSION = '2026-12-02 (7)';
+const APP_VERSION = '2026-12-02 (8)';
+// The reminder server (Cloudflare Worker). For local testing: localStorage['mealplan.server'] = 'http://localhost:8787'
+const SERVER = (localStorage.getItem('mealplan.server') || 'https://meal-plan-reminders.sallaryandpension.workers.dev').replace(/\/+$/, '');
 const main = document.getElementById('main');
 const dlg = document.getElementById('dlg');
+const tabs = document.getElementById('tabs');
 const TITLES = { week: 'תכנון ארוחות', prep: 'לו״ז הכנות', shop: 'רשימת קניות', settings: 'הגדרות' };
-const DEFAULT_SETTINGS = { breakfastTime: '08:00', lunchTime: '13:00', dinnerTime: '19:00', quietStart: '23:00', quietEnd: '07:00', planningDay: 6, planningTime: '20:00' };
-const DEFAULT_PUSH = { serverUrl: '', deviceKey: '', vapidKey: '', enabled: false, lastSync: 0, lastError: '', pending: null };
-let state, view = 'week', weekOffset = 0, saveTimer, syncTimer;
+const DEFAULT_SETTINGS = {
+  breakfastTime: '08:00', lunchTime: '13:00', dinnerTime: '19:00', quietStart: '23:00', quietEnd: '07:00',
+  planningDay: 6, planningTime: '20:00', planningMessage: R.DEFAULT_PLAN_MESSAGE,
+};
+const DEFAULT_PUSH = { deviceKey: '', vapidKey: '', enabled: false, lastSync: 0, lastError: '', pending: null };
+const DOC_KEYS = ['types', 'meals', 'settings', 'taskStatus', 'shopping', 'phrases'];
+let state, view = 'week', weekOffset = 0, saveTimer, syncTimer, loginMode = 'login';
 
 // ---------- helpers ----------
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const icon = cat => (R.ACTIONS[cat] || R.ACTIONS.none).icon;
 const typeById = id => state.types.find(t => t.id === id);
 const curWeek = () => R.addDays(R.weekStart(new Date()), weekOffset * 7);
+const me = () => state.auth?.user?.id;
+const other = () => R.otherUser(me());
 
 function persist() {
   clearTimeout(saveTimer);
   saveTimer = setTimeout(() => saveState(state).catch(e => toast('שגיאה בשמירה: ' + e.message)), 150);
-}
-// Every change is saved on the phone and, if reminders are on, sent to the reminder server shortly after.
-function save() {
-  persist();
-  scheduleSync();
 }
 function toast(msg) {
   const t = document.getElementById('toast');
@@ -33,7 +37,10 @@ function toast(msg) {
   toast.timer = setTimeout(() => (t.hidden = true), 2600);
 }
 function freshState() {
-  return { version: 2, typesVersion: R.TYPES_VERSION, settings: { ...DEFAULT_SETTINGS }, types: structuredClone(R.DEFAULT_TYPES), meals: [], taskStatus: {}, shopping: {}, push: { ...DEFAULT_PUSH } };
+  return {
+    version: 3, typesVersion: R.TYPES_VERSION, settings: { ...DEFAULT_SETTINGS }, types: structuredClone(R.DEFAULT_TYPES),
+    meals: [], taskStatus: {}, shopping: {}, phrases: {}, push: { ...DEFAULT_PUSH }, auth: null, docVersion: 0, outbox: [],
+  };
 }
 // Version 1 had recipes; each old meal becomes one item whose note is the old meal name.
 function oldMealToItems(m) {
@@ -44,6 +51,13 @@ function oldMealToItems(m) {
   const frozen = !Object.values(m.frozen || {}).includes(false);
   return [{ id: R.uid(), typeId, note: n, frozen }];
 }
+function fixMeals(meals) {
+  return (Array.isArray(meals) ? meals : []).map(m => {
+    const meal = Array.isArray(m.items) ? m : { id: m.id, date: m.date, time: m.time, items: oldMealToItems(m) };
+    if (!R.SLOTS[meal.slot]) meal.slot = R.slotFromTime(meal.time);  // meals saved with a clock time
+    return meal;
+  });
+}
 function migrate(s) {
   const v1 = !s.version || s.version < 2;
   let types = Array.isArray(s.types) && s.types.length ? s.types : structuredClone(R.DEFAULT_TYPES);
@@ -51,19 +65,86 @@ function migrate(s) {
     for (const t of R.DEFAULT_TYPES) if (!types.some(x => x.id === t.id || x.name === t.name)) types.push(structuredClone(t));
   }
   return {
-    version: 2,
+    version: 3,
     typesVersion: R.TYPES_VERSION,
     settings: { ...DEFAULT_SETTINGS, ...(s.settings || {}) },
     types,
-    meals: (Array.isArray(s.meals) ? s.meals : []).map(m => {
-      const meal = Array.isArray(m.items) ? m : { id: m.id, date: m.date, time: m.time, items: oldMealToItems(m) };
-      if (!R.SLOTS[meal.slot]) meal.slot = R.slotFromTime(meal.time);  // meals saved with a clock time
-      return meal;
-    }),
+    meals: fixMeals(s.meals),
     taskStatus: v1 ? {} : s.taskStatus || {},
     shopping: s.shopping || {},
+    phrases: s.phrases || {},
     push: { ...DEFAULT_PUSH, ...(s.push || {}) },
+    auth: s.auth || null,
+    docVersion: s.docVersion || 0,
+    outbox: Array.isArray(s.outbox) ? s.outbox : [],
   };
+}
+const docFromState = () => Object.fromEntries(DOC_KEYS.map(k => [k, structuredClone(state[k])]));
+
+// ---------- server ----------
+async function api(path, body) {
+  const headers = { 'Content-Type': 'application/json' };
+  if (state.auth?.token) headers.Authorization = 'Bearer ' + state.auth.token;
+  const res = await fetch(SERVER + path, body === undefined ? { headers } : { method: 'POST', headers, body: JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && state.auth && !path.startsWith('/auth/')) { signedOut(); throw new Error('צריך להתחבר מחדש'); }
+  if (!res.ok) throw new Error(data.error || `שגיאת שרת ${res.status}`);
+  return data;
+}
+function signedOut() {
+  state.auth = null;
+  state.push.enabled = false;
+  persist();
+  render();
+}
+
+// ---------- shared plan: every change is an operation sent to the server ----------
+// The change is applied here at once (works offline), queued, and sent; the server's merged plan comes back.
+function commit(op) {
+  R.applyOp(state, op, me());
+  state.outbox.push(op);
+  persist();
+  scheduleSync(400);
+}
+function applyServerDoc(doc, version) {
+  const d = R.normalizeDoc(doc);
+  for (const k of DOC_KEYS) state[k] = d[k];
+  state.settings = { ...DEFAULT_SETTINGS, ...state.settings };
+  state.meals = fixMeals(state.meals);
+  state.docVersion = version;
+  for (const op of state.outbox) { try { R.applyOp(state, op, me()); } catch { /* dropped by the server anyway */ } }
+}
+let syncing = false, syncAgain = false;
+function scheduleSync(ms = 1500) {
+  if (!state.auth) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, ms);
+}
+async function syncNow() {
+  if (!state.auth) return;
+  if (syncing) { syncAgain = true; return; }
+  syncing = true;
+  const before = state.docVersion;
+  try {
+    const sending = state.outbox.slice();
+    const r = sending.length ? await api('/state/ops', { ops: sending }) : await api('/state/get', {});
+    state.outbox = state.outbox.slice(sending.length);
+    applyServerDoc(r.doc, r.version);
+    persist();
+    if (state.docVersion !== before || sending.length) softRender();
+    if (state.push.enabled) await pushSync();
+  } catch (e) {
+    if (state.auth) console.warn('sync:', e.message);
+  } finally {
+    syncing = false;
+    if (syncAgain) { syncAgain = false; scheduleSync(200); }
+  }
+}
+// Re-draw unless the user is typing in the page, or a dialog is open.
+function softRender() {
+  const a = document.activeElement;
+  if (dlg.open || (a && main.contains(a) && /INPUT|TEXTAREA|SELECT/.test(a.tagName))) return;
+  render();
 }
 
 // ---------- tasks ----------
@@ -122,13 +203,74 @@ function taskRow(t) {
   </div>`;
 }
 
+// ---------- login ----------
+let usersInfo = null;
+function viewLogin() {
+  const reg = loginMode === 'register';
+  const users = usersInfo?.users || Object.entries(R.USERS).map(([id, name]) => ({ id, name, registered: false }));
+  const free = users.filter(u => !u.registered);
+  return `<section class="card form login">
+    <h2>שלום! 👋</h2>
+    <p class="muted">מתחברים פעם אחת, ונשארים מחוברים עד שבוחרים לצאת. הדר ואור רואים את אותו תכנון ארוחות.</p>
+    <div class="segs" role="radiogroup">
+      <label class="seg"><input type="radio" name="mode" value="login"${reg ? '' : ' checked'} data-act="login-mode"><span>כניסה</span></label>
+      <label class="seg"><input type="radio" name="mode" value="register"${reg ? ' checked' : ''} data-act="login-mode"><span>הרשמה ראשונה</span></label>
+    </div>
+    <form id="loginForm">
+      ${reg ? `<p class="lbl">מי את/ה?</p><div class="segs">${users.map(u => `<label class="seg"><input type="radio" name="userId" value="${u.id}"${u.registered ? ' disabled' : ''}${free[0]?.id === u.id ? ' checked' : ''}><span>${u.name}${u.registered ? ' ✔' : ''}</span></label>`).join('')}</div>
+        ${!free.length ? '<p class="muted">שני המשתמשים כבר נרשמו – בוחרים "כניסה".</p>' : ''}` : ''}
+      <label>אימייל<input type="email" name="email" autocomplete="username" dir="ltr" required></label>
+      <label>סיסמה${reg ? ' (6 תווים לפחות)' : ''}<input type="password" name="password" autocomplete="${reg ? 'new-password' : 'current-password'}" dir="ltr" minlength="${reg ? 6 : 1}" required></label>
+      <button class="btn primary wide"${reg && !free.length ? ' disabled' : ''}>${reg ? 'הרשמה' : 'כניסה'}</button>
+      <p class="err" id="loginErr"></p>
+    </form>
+  </section>`;
+}
+async function loadUsersInfo() {
+  try { usersInfo = await api('/auth/users'); } catch { usersInfo = null; }
+  if (!state.auth) render();
+}
+async function submitLogin(f) {
+  const err = document.getElementById('loginErr');
+  const btn = f.querySelector('button');
+  err.textContent = '';
+  btn.disabled = true;
+  try {
+    const body = { email: f.elements.email.value, password: f.elements.password.value };
+    if (loginMode === 'register') body.userId = f.querySelector('input[name=userId]:checked')?.value;
+    const r = await api(loginMode === 'register' ? '/auth/register' : '/auth/login', body);
+    state.auth = { token: r.token, user: r.user };
+    // The first phone to log in uploads the plan it already has; otherwise the shared plan replaces this phone's.
+    const s = await api('/state/get', {});
+    if (s.version === 0) {
+      const local = docFromState();
+      delete local.phrases;
+      const r2 = await api('/state/ops', { ops: [{ t: 'init', doc: local }] });
+      state.outbox = [];
+      applyServerDoc(r2.doc, r2.version);
+    } else {
+      state.outbox = [];
+      applyServerDoc(s.doc, s.version);
+    }
+    persist();
+    view = 'week';
+    render();
+    toast(`ברוך/ה הבא/ה, ${r.user.name}!`);
+    if (state.push.enabled) pushSync();
+  } catch (e) {
+    err.textContent = e.message;
+    btn.disabled = false;
+  }
+}
+
 // ---------- views ----------
 function viewWeek() {
   const ws = curWeek(), now = new Date(), today = R.ymd(now);
   const meals = mealsInWeek(ws);
   let html = weekNav(ws);
-  if (weekOffset === 0 && now.getDay() === Number(state.settings.planningDay) && !mealsInWeek(R.addDays(ws, 7)).length) {
-    html += `<div class="banner">🗓️ זה הזמן לתכנן את השבוע הבא <button class="btn small primary" data-act="week-next">לתכנון</button></div>`;
+  if (weekOffset === 0 && now.getDay() === Number(state.settings.planningDay)
+    && !R.weekIsPlanned(state, R.ymd(R.addDays(ws, 7)))) {
+    html += `<div class="banner">🗓️ ${esc(state.settings.planningMessage || R.DEFAULT_PLAN_MESSAGE)} <button class="btn small primary" data-act="week-next">לתכנון</button></div>`;
   }
   if (weekOffset === 0) {
     const next = allTasks().filter(t => ['due', 'pending', 'snoozed'].includes(t.status))
@@ -178,6 +320,8 @@ function viewPrep() {
 }
 
 // Shopping list: everything planned this week that is not already in the freezer, plus items added by hand.
+const shopWeek = () => structuredClone(state.shopping[R.ymd(curWeek())] || { checked: {}, extra: [] });
+const saveShopWeek = value => commit({ t: 'shop.set', week: R.ymd(curWeek()), value });
 function shopData(ws) {
   const key = R.ymd(ws);
   const sh = state.shopping[key] || { checked: {}, extra: [] };
@@ -185,9 +329,8 @@ function shopData(ws) {
   for (const m of mealsInWeek(ws)) {
     for (const i of m.items || []) {
       const t = typeById(i.typeId);
-      if (t?.action === 'thaw' && i.frozen !== false) continue; // already in my freezer
-      const name = R.itemLabel(i, t);
-      items.push({ key: `m:${m.id}:${i.id}`, name, sub: `${R.DAYS[R.parseYmd(m.date).getDay()]}`, aisle: R.guessAisle(t?.name || name) });
+      if (t?.action === 'thaw' && i.frozen !== false) continue; // already in the freezer
+      items.push({ key: `m:${m.id}:${i.id}`, name: R.itemLabel(i, t), sub: R.DAYS[R.parseYmd(m.date).getDay()], aisle: R.guessAisle(t?.name || i.note) });
     }
   }
   for (const x of sh.extra || []) items.push({ key: 'x:' + x.id, name: x.name, aisle: R.guessAisle(x.name), extra: x.id });
@@ -230,10 +373,33 @@ function typeRow(t = {}) {
     <label class="ty-hours"><input type="number" class="ty-h" min="0" step="1" inputmode="numeric" value="${t.hours ?? 24}"> ש׳ לפני</label>
   </div>`;
 }
+const phraseRow = (p = {}) => `<div class="phrase-row" data-phrase-id="${esc(p.id || R.uid())}">
+    <input class="ph-text" value="${esc(p.text)}" placeholder="למשל: את הכי טובה 💛" maxlength="200">
+    <button type="button" class="icon-btn small" data-act="del-row" aria-label="הסרה">✕</button>
+  </div>`;
 function viewSettings() {
   const s = state.settings;
+  const otherName = R.USERS[other()];
   const dayOpts = R.DAYS.map((d, i) => `<option value="${i}"${Number(s.planningDay) === i ? ' selected' : ''}>${d}</option>`).join('');
   return `<section class="card form">
+      <h2>החשבון שלי</h2>
+      <p>מחובר/ת כ<b>${esc(state.auth.user.name)}</b></p>
+      <button class="btn ghost danger" data-act="logout">יציאה</button>
+    </section>
+    <section class="card form">
+      <h2>משפטים ל${otherName} 💌</h2>
+      <p class="muted">כל התראה ש${otherName} מקבל/ת תכלול משפט אקראי מהרשימה הזו. ${otherName} לא רואה אותם באפליקציה – רק בהתראות.</p>
+      <div id="phrases">${(state.phrases[other()] || []).map(phraseRow).join('')}</div>
+      <button class="btn small" data-act="add-phrase">+ משפט</button>
+    </section>
+    <section class="card form">
+      <h2>תכנון שבועי</h2>
+      <div class="row2"><label>יום<select data-setting="planningDay">${dayOpts}</select></label>
+      <label>בשעה<input type="time" data-setting="planningTime" value="${s.planningTime}"></label></div>
+      <label>ההודעה<input data-setting="planningMessage" value="${esc(s.planningMessage)}" maxlength="120"></label>
+      <p class="muted">נשלחת לשניכם. אם בשבוע הבא יש יום בלי ארוחה, היא נשלחת שוב אחרי 10, 20 ו-30 דקות.</p>
+    </section>
+    <section class="card form">
       <h2>סוגי מנות</h2>
       <p class="muted">מה אפשר לבחור בכל ארוחה, ומתי להזכיר. למשל בשר: הפשרה 24 שעות לפני.</p>
       <div id="types">${state.types.map(typeRow).join('')}</div>
@@ -245,8 +411,6 @@ function viewSettings() {
       <div class="row3 slots3"><label>בוקר<input type="time" data-setting="breakfastTime" value="${s.breakfastTime}"></label>
       <label>צהריים<input type="time" data-setting="lunchTime" value="${s.lunchTime}"></label>
       <label>ערב<input type="time" data-setting="dinnerTime" value="${s.dinnerTime}"></label></div>
-      <div class="row2"><label>יום תכנון שבועי<select data-setting="planningDay">${dayOpts}</select></label>
-      <label>בשעה<input type="time" data-setting="planningTime" value="${s.planningTime}"></label></div>
       <div class="row2"><label>שעות שקט מ־<input type="time" data-setting="quietStart" value="${s.quietStart}"></label>
       <label>עד<input type="time" data-setting="quietEnd" value="${s.quietEnd}"></label></div>
       <p class="muted">תזכורת שנופלת בשעות השקט מוקדמת לחצי שעה לפני תחילתן, אף פעם לא נדחית.</p>
@@ -254,66 +418,54 @@ function viewSettings() {
     ${pushCard()}
     <section class="card form">
       <h2>גיבוי</h2>
-      <p class="muted">כל הנתונים שמורים רק בטלפון הזה. כדאי לשמור גיבוי מדי פעם.</p>
+      <p class="muted">התכנון שמור בשרת ומשותף לשניכם. אפשר גם לשמור עותק לקובץ.</p>
       <div class="actions"><button class="btn primary" data-act="export">שמירת גיבוי</button>
         <button class="btn" data-act="import">שחזור מגיבוי</button></div>
       <input type="file" id="importFile" accept="application/json,.json" hidden>
-      <p class="muted" id="persist"></p>
     </section>
     <section class="card form">
       <h2>בטיחות מזון</h2>
       <p class="muted">הזמנים מבוססים על הפשרה במקרר, לא על השיש. נתח גדול (צלי, עוף שלם) צריך יותר זמן. מומלץ לבדוק מול הנחיות משרד הבריאות.</p>
     </section>
-    <section class="card form">
-      <button class="btn danger ghost" data-act="reset">מחיקת כל הנתונים</button>
-    </section>
     <p class="muted version">גרסה ${APP_VERSION}</p>`;
 }
 function saveTypes() {
-  const rows = [...document.querySelectorAll('#types .type-row')];
-  state.types = rows.map(r => ({
+  const types = [...document.querySelectorAll('#types .type-row')].map(r => ({
     id: r.dataset.typeId,
     icon: r.querySelector('.ty-icon').value.trim() || '🍽️',
     name: r.querySelector('.ty-name').value.trim(),
     action: r.querySelector('.ty-action').value,
     hours: Math.max(0, Number(r.querySelector('.ty-h').value) || 0),
   })).filter(t => t.name);
-  save();
+  commit({ t: 'types.set', types });
+  toast('נשמר');
+}
+function savePhrases() {
+  const list = [...document.querySelectorAll('#phrases .phrase-row')]
+    .map(r => ({ id: r.dataset.phraseId, text: r.querySelector('.ph-text').value.trim() })).filter(p => p.text);
+  commit({ t: 'phrases.set', to: other(), list });
   toast('נשמר');
 }
 
 const VIEWS = { week: viewWeek, prep: viewPrep, shop: viewShop, settings: viewSettings };
 function render() {
-  main.innerHTML = VIEWS[view]();
+  const loggedIn = !!state.auth;
+  tabs.hidden = !loggedIn;
+  main.innerHTML = loggedIn ? VIEWS[view]() : viewLogin();
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
-  document.getElementById('title').textContent = TITLES[view];
-  if (view === 'settings') showPersist();
-}
-async function showPersist() {
-  const el = document.getElementById('persist');
-  if (!el || !navigator.storage?.persisted) return;
-  el.textContent = (await navigator.storage.persisted()) ? 'האחסון מוגן מפני מחיקה אוטומטית.' : '';
+  document.getElementById('title').textContent = loggedIn ? TITLES[view] : 'תכנון ארוחות';
 }
 
-// ---------- phone reminders (Web Push through the Cloudflare reminder server) ----------
+// ---------- phone reminders (Web Push through the reminder server) ----------
 const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
-const serverUrl = () => (state.push.serverUrl || '').trim().replace(/\/+$/, '');
 const b64uToBytes = s => {
   const t = s.replace(/-/g, '+').replace(/_/g, '/');
   return Uint8Array.from(atob(t + '==='.slice((t.length + 3) % 4)), c => c.charCodeAt(0));
 };
 const randomKey = () => btoa(String.fromCharCode(...crypto.getRandomValues(new Uint8Array(32))))
   .replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-
-async function api(path, body) {
-  const res = await fetch(serverUrl() + path, body
-    ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `שגיאת שרת ${res.status}`);
-  return data;
-}
 
 function pushCard() {
   const p = state.push;
@@ -327,12 +479,130 @@ function pushCard() {
     : '<button class="btn primary" data-act="push-on">הפעלת תזכורות</button>';
   return `<section class="card form">
     <h2>תזכורות בטלפון</h2>${iosHint}
-    <label>כתובת שרת התזכורות<input type="url" data-push="serverUrl" value="${esc(p.serverUrl)}" dir="ltr"
-      placeholder="https://….workers.dev" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
     <p class="muted" id="pushStatus">${pushStatusText()}</p>
     <div class="actions">${buttons}</div>
     <ol class="steps" id="pushTest" hidden></ol>
   </section>`;
+}
+function pushStatusText() {
+  const p = state.push;
+  let s;
+  if (!p.enabled) s = 'לוחצים "הפעלת תזכורות" ומאשרים התראות. כל טלפון מפעיל בנפרד.';
+  else {
+    s = '✔ התזכורות פעילות בטלפון הזה.';
+    if (p.lastSync) s += ` סנכרון אחרון: ${R.fmtDM(new Date(p.lastSync))} ${R.fmtHM(new Date(p.lastSync))}.`;
+    if (p.pending != null) s += p.pending === 1 ? ' תזכורת אחת ממתינה.' : ` ${p.pending} תזכורות ממתינות.`;
+  }
+  if (p.lastError) s += `<br><span class="err">⚠️ ${esc(p.lastError)}</span>`;
+  return s;
+}
+function showPushStatus() {
+  const el = document.getElementById('pushStatus');
+  if (el) el.innerHTML = pushStatusText();
+}
+
+// Must start from a tap: iPhone only shows the permission prompt in response to one.
+async function enablePush() {
+  if (!pushSupported()) {
+    toast(isIOS && !isStandalone() ? 'באייפון: פותחים את האפליקציה מהאייקון במסך הבית' : 'הדפדפן הזה לא תומך בהתראות');
+    return;
+  }
+  const permission = await Notification.requestPermission();
+  if (permission !== 'granted') { toast('ההתראות לא אושרו. אפשר לאשר בהגדרות הטלפון'); return; }
+  try {
+    const reg = await navigator.serviceWorker.ready;
+    const publicKey = (await api('/vapid-public-key')).publicKey;
+    let sub = await reg.pushManager.getSubscription();
+    if (sub && state.push.vapidKey && state.push.vapidKey !== publicKey) { await sub.unsubscribe(); sub = null; }
+    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(publicKey) });
+    Object.assign(state.push, { vapidKey: publicKey, deviceKey: state.push.deviceKey || randomKey(), enabled: true, lastError: '' });
+    persist();
+    await pushSync();
+    render();
+    toast(state.push.lastError ? 'הופעל, אבל הסנכרון נכשל' : 'התזכורות הופעלו ✔');
+  } catch (e) {
+    state.push.lastError = e.message;
+    persist();
+    render();
+    toast('ההפעלה נכשלה: ' + e.message);
+  }
+}
+
+// Reminders both phones get: open prep tasks in the next 14 days, plus the weekly planning message
+// (and its repeats after 10, 20 and 30 minutes, which the server skips once next week has a meal every day).
+function buildReminders() {
+  const now = Date.now(), horizon = now + 14 * 86400e3;
+  const list = allTasks()
+    .filter(t => t.status !== 'done' && t.status !== 'missed' && t.fireAt.getTime() < horizon && t.fireAt.getTime() > now - 12 * 3600e3)
+    .map(t => ({
+      id: t.id,
+      fireAt: t.fireAt.getTime(),
+      title: `${icon(t.cat)} ${t.title}`,
+      body: `לארוחת ${R.slotLabel(t.meal)} של ${R.DAYS[t.mealAt.getDay()]}`,
+      url: './?task=' + encodeURIComponent(t.id),
+    }));
+  return [...list, ...planningReminders()].sort((a, b) => a.fireAt - b.fireAt).slice(0, 300);
+}
+function planningReminders() {
+  const s = state.settings, now = Date.now(), out = [];
+  const msg = s.planningMessage || R.DEFAULT_PLAN_MESSAGE;
+  for (let i = -1; i < 22; i++) {
+    const d = R.addDays(new Date(), i);
+    if (d.getDay() !== Number(s.planningDay)) continue;
+    const at = R.toDate(R.ymd(d), s.planningTime || '20:00').getTime();
+    const sunday = R.ymd(R.addDays(R.weekStart(new Date(at)), 7));   // the week that starts after the planning day
+    for (const k of [0, 10, 20, 30]) {
+      const fireAt = at + k * 60e3;
+      if (fireAt < now - 3600e3) continue;
+      out.push({
+        id: `plan|${R.ymd(d)}|${k}`, fireAt, title: `🗓️ ${msg}`,
+        body: k ? 'בשבוע הבא עדיין יש יום בלי ארוחה' : 'נכנסים ובוחרים מה אוכלים בכל יום',
+        url: './?view=week&week=next', weekCheck: k ? sunday : undefined,
+      });
+    }
+  }
+  return out;
+}
+
+// The phone's push address expired (Apple/Google answered 404/410): drop it and register again.
+async function renewSubscription() {
+  const reg = await navigator.serviceWorker.ready;
+  const old = await reg.pushManager.getSubscription();
+  await old?.unsubscribe().catch(() => {});
+  const key = state.push.vapidKey || (await api('/vapid-public-key')).publicKey;
+  try {
+    return await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(key) });
+  } catch {
+    state.push.enabled = false;
+    throw new Error('הרישום להתראות פג ולא הצלחתי לחדש אותו לבד. לוחצים שוב "הפעלת תזכורות".');
+  }
+}
+// Registers this phone and sends the reminders. Handles an expired push address and an out-of-date plan.
+async function syncWith(sub) {
+  const send = s => api('/push/sync', { deviceKey: state.push.deviceKey, subscription: s.toJSON(), version: state.docVersion, reminders: buildReminders() });
+  let res = await send(sub);
+  if (res.resubscribe) { sub = await renewSubscription(); res = await send(sub); }
+  if (res.stale) {   // the other phone changed the plan meanwhile: fetch it, then send again
+    const s = await api('/state/get', {});
+    applyServerDoc(s.doc, s.version);
+    softRender();
+    res = await send(sub);
+  }
+  if (res.resubscribe) throw new Error('גם אחרי רישום מחדש השרת לא מקבל את הטלפון');
+  Object.assign(state.push, { lastSync: Date.now(), lastError: res.lastError || '', pending: res.pending });
+  return { res, sub };
+}
+async function pushSync() {
+  if (!state.push.enabled || !state.auth || !pushSupported()) return;
+  try {
+    const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+    if (!sub) { state.push.enabled = false; throw new Error('ההרשמה להתראות בוטלה בטלפון. צריך להפעיל מחדש.'); }
+    await syncWith(sub);
+  } catch (e) {
+    state.push.lastError = navigator.onLine === false ? 'אין אינטרנט – יסונכרן כשהחיבור יחזור' : e.message;
+  }
+  persist();
+  showPushStatus();
 }
 
 // Step-by-step check, so a failure says exactly where it stopped.
@@ -350,7 +620,6 @@ async function runPushTest() {
   const fail = (s, hint) => { s.ok = false; s.hint = hint; draw(); persist(); showPushStatus(); };
   const service = sub => (/apple/.test(sub?.endpoint) ? 'Apple' : /google/.test(sub?.endpoint) ? 'Google' : 'ההתראות');
 
-  // 0. permission
   let s = step('1. הרשאה להצגת התראות');
   if (!pushSupported()) return fail(s, isIOS && !isStandalone() ? 'באייפון צריך לפתוח את האפליקציה מהאייקון במסך הבית.' : 'הדפדפן הזה לא תומך בהתראות.');
   if (Notification.permission !== 'granted') {
@@ -360,7 +629,6 @@ async function runPushTest() {
   }
   pass(s, '1. יש הרשאה להצגת התראות');
 
-  // 1. push registration on this phone
   s = step('2. רישום הטלפון לקבלת התראות');
   let sub;
   try {
@@ -369,160 +637,22 @@ async function runPushTest() {
     pass(s, `2. הטלפון רשום לקבלת התראות (${service(sub)})`);
   } catch (e) { return fail(s, e.message); }
 
-  // 2. reminder server
   s = step('3. חיבור לשרת התזכורות');
   try {
     ({ sub } = await syncWith(sub));
     pass(s, `3. השרת מחובר – ${state.push.pending ?? 0} תזכורות ממתינות`);
   } catch (e) { return fail(s, e.message); }
 
-  // 3. a real push through Apple/Google
   s = step(`4. שליחת התראה דרך ${service(sub)}`);
   try {
-    let r = await api('/test', { deviceKey: state.push.deviceKey });
-    if (r.gone) {   // the address had expired: register again and retry once
+    let r = await api('/push/test', { deviceKey: state.push.deviceKey });
+    if (r.gone) {
       ({ sub } = await syncWith(await renewSubscription()));
-      r = await api('/test', { deviceKey: state.push.deviceKey });
+      r = await api('/push/test', { deviceKey: state.push.deviceKey });
     }
     if (r.ok) pass(s, `4. ${service(sub)} קיבלו את ההתראה – היא אמורה להופיע עכשיו`);
     else fail(s, `${service(sub)} החזירו שגיאה ${r.status || ''} ${r.detail || ''}`.trim());
   } catch (e) { fail(s, e.message); }
-  persist();
-  showPushStatus();
-}
-function pushStatusText() {
-  const p = state.push;
-  let s;
-  if (!p.enabled) {
-    s = p.vapidKey ? 'השרת מחובר ✔ נשאר ללחוץ "הפעלת תזכורות".' : 'מדביקים את כתובת השרת מ-Cloudflare ולוחצים "הפעלת תזכורות".';
-  } else {
-    s = '✔ התזכורות פעילות.';
-    if (p.lastSync) s += ` סנכרון אחרון: ${R.fmtDM(new Date(p.lastSync))} ${R.fmtHM(new Date(p.lastSync))}.`;
-    if (p.pending != null) s += p.pending === 1 ? ' תזכורת אחת ממתינה.' : ` ${p.pending} תזכורות ממתינות.`;
-  }
-  if (p.lastError) s += `<br><span class="err">⚠️ ${esc(p.lastError)}</span>`;
-  return s;
-}
-function showPushStatus() {
-  const el = document.getElementById('pushStatus');
-  if (el) el.innerHTML = pushStatusText();
-}
-
-async function connectServer(url) {
-  state.push.serverUrl = url.trim();
-  state.push.vapidKey = '';
-  state.push.lastError = '';
-  if (state.push.serverUrl && !/^https:\/\/|^http:\/\/localhost[:/]/.test(state.push.serverUrl)) {
-    state.push.lastError = 'הכתובת צריכה להתחיל ב-https://';
-  } else if (state.push.serverUrl) {
-    try {
-      state.push.vapidKey = (await api('/vapid-public-key')).publicKey;
-      toast('השרת מחובר ✔');
-    } catch (e) {
-      state.push.lastError = 'לא הצלחתי להתחבר לשרת: ' + e.message;
-    }
-  }
-  persist();
-  showPushStatus();
-}
-
-// Must start from a tap: iPhone only shows the permission prompt in response to one.
-async function enablePush() {
-  if (!serverUrl()) { toast('קודם מדביקים את כתובת שרת התזכורות'); return; }
-  if (!pushSupported()) {
-    toast(isIOS && !isStandalone() ? 'באייפון: פותחים את האפליקציה מהאייקון במסך הבית' : 'הדפדפן הזה לא תומך בהתראות');
-    return;
-  }
-  const permission = await Notification.requestPermission();
-  if (permission !== 'granted') { toast('ההתראות לא אושרו. אפשר לאשר בהגדרות הטלפון'); return; }
-  try {
-    const reg = await navigator.serviceWorker.ready;
-    const publicKey = state.push.vapidKey || (await api('/vapid-public-key')).publicKey;
-    let sub = await reg.pushManager.getSubscription();
-    if (sub && state.push.vapidKey && state.push.vapidKey !== publicKey) { await sub.unsubscribe(); sub = null; }
-    if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(publicKey) });
-    Object.assign(state.push, { vapidKey: publicKey, deviceKey: state.push.deviceKey || randomKey(), enabled: true, lastError: '' });
-    persist();
-    await pushSync();
-    render();
-    toast(state.push.lastError ? 'הופעל, אבל הסנכרון נכשל' : 'התזכורות הופעלו ✔');
-  } catch (e) {
-    state.push.lastError = e.message;
-    persist();
-    render();
-    toast('ההפעלה נכשלה: ' + e.message);
-  }
-}
-
-// The reminders the server should send: open prep tasks in the next 14 days, plus the weekly planning nudge.
-function buildReminders() {
-  const now = Date.now(), horizon = now + 14 * 86400e3;
-  const list = allTasks()
-    .filter(t => t.status !== 'done' && t.status !== 'missed' && t.fireAt.getTime() < horizon && t.fireAt.getTime() > now - 12 * 3600e3)
-    .map(t => ({
-      id: t.id,
-      fireAt: t.fireAt.getTime(),
-      title: `${icon(t.cat)} ${t.title}`,
-      body: `לארוחת ${R.slotLabel(t.meal)} של ${R.DAYS[t.mealAt.getDay()]}`,
-      url: './?task=' + encodeURIComponent(t.id),
-    }));
-  const plan = nextPlanningTime();
-  if (plan) list.push({ id: 'plan|' + R.ymd(plan), fireAt: plan.getTime(), title: '🗓️ מה מבשלים השבוע?', body: 'הגיע הזמן לתכנן את הארוחות של השבוע הבא', url: './?view=week&week=next' });
-  return list.sort((a, b) => a.fireAt - b.fireAt).slice(0, 300);
-}
-function nextPlanningTime() {
-  const s = state.settings, now = new Date();
-  for (let i = 0; i < 8; i++) {
-    const d = R.addDays(now, i);
-    if (d.getDay() !== Number(s.planningDay)) continue;
-    const t = R.toDate(R.ymd(d), s.planningTime || '20:00');
-    if (t > now) return t;
-  }
-  return null;
-}
-// The phone's push address expired (Apple/Google answered 404/410): drop it and register again.
-// Works without a tap once permission was granted; if the phone refuses, the user taps "הפעלת תזכורות" again.
-async function renewSubscription() {
-  const reg = await navigator.serviceWorker.ready;
-  const old = await reg.pushManager.getSubscription();
-  await old?.unsubscribe().catch(() => {});
-  const key = state.push.vapidKey || (await api('/vapid-public-key')).publicKey;
-  try {
-    return await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(key) });
-  } catch (e) {
-    state.push.enabled = false;
-    throw new Error('הרישום להתראות פג ולא הצלחתי לחדש אותו לבד. לוחצים שוב "הפעלת תזכורות".');
-  }
-}
-// Sends the reminders; if the server says the push address expired, registers again and retries once.
-async function syncWith(sub) {
-  let res = await api('/sync', { deviceKey: state.push.deviceKey, subscription: sub.toJSON(), reminders: buildReminders() });
-  if (res.resubscribe) {
-    sub = await renewSubscription();
-    res = await api('/sync', { deviceKey: state.push.deviceKey, subscription: sub.toJSON(), reminders: buildReminders() });
-    if (res.resubscribe) throw new Error('גם אחרי רישום מחדש השרת לא מקבל את הטלפון');
-  }
-  Object.assign(state.push, { lastSync: Date.now(), lastError: res.lastError || '', pending: res.pending });
-  return { res, sub };
-}
-function scheduleSync() {
-  if (!state.push?.enabled) return;
-  clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => pushSync(), 1500);
-}
-async function pushSync() {
-  if (!state.push.enabled || !serverUrl() || !pushSupported()) return;
-  try {
-    const reg = await navigator.serviceWorker.ready;
-    const sub = await reg.pushManager.getSubscription();
-    if (!sub) {
-      state.push.enabled = false;
-      throw new Error('ההרשמה להתראות בוטלה בטלפון. צריך להפעיל מחדש.');
-    }
-    await syncWith(sub);
-  } catch (e) {
-    state.push.lastError = navigator.onLine === false ? 'אין אינטרנט – יסונכרן כשהחיבור יחזור' : e.message;
-  }
   persist();
   showPushStatus();
 }
@@ -603,22 +733,17 @@ function updatePreview(f) {
       ${late ? `<div class="warn-txt">⚠️ ${warn}</div>` : ''}</div>`;
   }).join('') : `<p class="muted">אין צורך בהכנה מראש.</p>`;
 }
-function clearStatuses(mealId) {
-  for (const k of Object.keys(state.taskStatus)) if (k.startsWith(mealId + '|')) delete state.taskStatus[k];
-}
 function saveMeal(f) {
   const m = readMeal(f);
   if (!m.items.length) { toast('בוחרים לפחות סוג אחד (בשר, עוף, דגים…)'); return; }
+  let clearTasks = false;
   if (dlg.dataset.mealId) {
-    const i = state.meals.findIndex(x => x.id === m.id);
-    const old = state.meals[i];
-    if (old.date !== m.date || old.slot !== m.slot) clearStatuses(m.id);
-    state.meals[i] = m;
+    const old = state.meals.find(x => x.id === m.id);
+    clearTasks = !!old && (old.date !== m.date || old.slot !== m.slot);
   } else {
     m.id = R.uid();
-    state.meals.push(m);
   }
-  save();
+  commit({ t: 'meal.put', meal: m, clearTasks });
   dlg.close();
   render();
   toast('הארוחה נשמרה');
@@ -627,7 +752,9 @@ function saveMeal(f) {
 // ---------- backup ----------
 async function exportBackup() {
   const name = `meal-plan-backup-${R.ymd(new Date())}.json`;
-  const file = new File([JSON.stringify(state, null, 1)], name, { type: 'application/json' });
+  const data = docFromState();
+  delete data.phrases;
+  const file = new File([JSON.stringify(data, null, 1)], name, { type: 'application/json' });
   if (navigator.canShare?.({ files: [file] })) {
     try { await navigator.share({ files: [file], title: 'גיבוי תכנון ארוחות' }); return; }
     catch (e) { if (e.name === 'AbortError') return; }
@@ -645,9 +772,8 @@ async function importBackup(file) {
   try {
     const data = JSON.parse(await file.text());
     if (!Array.isArray(data.meals)) throw new Error('הקובץ לא נראה כמו גיבוי של האפליקציה');
-    if (!confirm(`לשחזר ${data.meals.length} ארוחות? הנתונים הנוכחיים יוחלפו.`)) return;
-    state = migrate(data);
-    await saveState(state);
+    if (!confirm(`לשחזר ${data.meals.length} ארוחות? התכנון המשותף של שניכם יוחלף.`)) return;
+    commit({ t: 'doc.replace', doc: { ...migrate(data), phrases: undefined } });
     render();
     toast('הגיבוי שוחזר');
   } catch (e) {
@@ -657,6 +783,17 @@ async function importBackup(file) {
 
 // ---------- actions ----------
 const ACTIONS = {
+  'login-mode': b => { loginMode = b.value; render(); },
+  'logout': async () => {
+    if (!confirm('לצאת מהחשבון בטלפון הזה?')) return;
+    try {
+      if (state.push.enabled) await api('/push/unsubscribe', { deviceKey: state.push.deviceKey });
+      await api('/auth/logout', {});
+    } catch { /* signed out locally anyway */ }
+    loginMode = 'login';
+    signedOut();
+    loadUsersInfo();
+  },
   'week-prev': () => { weekOffset--; render(); },
   'week-next': () => { weekOffset++; render(); },
   'week-today': () => { weekOffset = 0; render(); },
@@ -669,21 +806,19 @@ const ACTIONS = {
     updatePreview(document.getElementById('mealForm'));
   },
   'meal-delete': () => {
-    const id = dlg.dataset.mealId;
     if (!confirm('למחוק את הארוחה?')) return;
-    state.meals = state.meals.filter(m => m.id !== id);
-    clearStatuses(id);
-    save(); dlg.close(); render();
+    commit({ t: 'meal.del', id: dlg.dataset.mealId });
+    dlg.close(); render();
   },
-  'task-done': b => { state.taskStatus[b.dataset.id] = { status: 'done', at: Date.now() }; save(); render(); toast('סומן כבוצע ✔'); },
+  'task-done': b => { commit({ t: 'task.set', id: b.dataset.id, value: { status: 'done', at: Date.now(), by: me() } }); render(); toast('סומן כבוצע ✔'); },
   'task-snooze': b => {
     const t = allTasks().find(x => x.id === b.dataset.id);
     if (!t) return;
     const until = Math.max(Date.now(), t.fireAt.getTime()) + 3600e3;
-    state.taskStatus[t.id] = { status: 'snoozed', until };
-    save(); render(); toast(`נדחה ל-${R.fmtHM(new Date(until))}`);
+    commit({ t: 'task.set', id: t.id, value: { status: 'snoozed', until } });
+    render(); toast(`נדחה ל-${R.fmtHM(new Date(until))}`);
   },
-  'task-undo': b => { delete state.taskStatus[b.dataset.id]; save(); render(); },
+  'task-undo': b => { commit({ t: 'task.set', id: b.dataset.id, value: null }); render(); },
   'shop-share': async () => {
     const { items } = shopData(curWeek());
     const lines = [`🛒 רשימת קניות – שבוע ${R.fmtDM(curWeek())}`];
@@ -696,30 +831,34 @@ const ACTIONS = {
     else window.open('https://wa.me/?text=' + encodeURIComponent(text), '_blank');
   },
   'shop-clear': () => {
-    const sh = state.shopping[R.ymd(curWeek())];
-    if (!sh) return;
+    const sh = shopWeek();
     const checkedExtra = new Set(Object.keys(sh.checked).filter(k => k.startsWith('x:')).map(k => k.slice(2)));
     sh.extra = (sh.extra || []).filter(x => !checkedExtra.has(x.id));
     sh.checked = {};
-    save(); render();
+    saveShopWeek(sh); render();
   },
   'shop-del-extra': b => {
-    const sh = state.shopping[R.ymd(curWeek())];
-    sh.extra = sh.extra.filter(x => x.id !== b.dataset.id);
+    const sh = shopWeek();
+    sh.extra = (sh.extra || []).filter(x => x.id !== b.dataset.id);
     delete sh.checked['x:' + b.dataset.id];
-    save(); render();
+    saveShopWeek(sh); render();
   },
   'add-type': () => {
     document.getElementById('types').insertAdjacentHTML('beforeend', typeRow({}));
     document.querySelector('#types .type-row:last-child .ty-name').focus();
   },
+  'add-phrase': () => {
+    document.getElementById('phrases').insertAdjacentHTML('beforeend', phraseRow({}));
+    document.querySelector('#phrases .phrase-row:last-child .ph-text').focus();
+  },
   'del-row': b => {
-    const row = b.closest('.item-row, .type-row');
-    const inTypes = !!row.closest('#types');
-    if (inTypes && state.meals.some(m => m.items?.some(i => i.typeId === row.dataset.typeId))
+    const row = b.closest('.item-row, .type-row, .phrase-row');
+    const where = row.closest('#types') ? 'types' : row.closest('#phrases') ? 'phrases' : 'meal';
+    if (where === 'types' && state.meals.some(m => m.items?.some(i => i.typeId === row.dataset.typeId))
       && !confirm('הסוג הזה משמש בארוחות שכבר תוכננו. להסיר אותו?')) return;
     row.remove();
-    if (inTypes) saveTypes();
+    if (where === 'types') saveTypes();
+    if (where === 'phrases') savePhrases();
     const f = document.getElementById('mealForm');
     if (f && dlg.open) updatePreview(f);
   },
@@ -728,21 +867,21 @@ const ACTIONS = {
   // The server sends it 5 seconds later, so there is time to close the app or lock the screen.
   'push-delay': async () => {
     try {
-      let r = await api('/test', { deviceKey: state.push.deviceKey, delay: 5 });
-      if (r.gone) {   // expired push address: register again and retry once
+      let r = await api('/push/test', { deviceKey: state.push.deviceKey, delay: 5 });
+      if (r.gone) {
         await syncWith(await renewSubscription());
-        r = await api('/test', { deviceKey: state.push.deviceKey, delay: 5 });
+        r = await api('/push/test', { deviceKey: state.push.deviceKey, delay: 5 });
       }
       toast(r.ok ? 'ההתראה תגיע בעוד 5 שניות – אפשר לסגור את האפליקציה או לנעול מסך' : 'השליחה נכשלה – כדאי להריץ "בדיקת התראות"');
     } catch (e) { toast('השליחה נכשלה: ' + e.message); }
   },
-  'push-sync': async () => { await pushSync(); toast(state.push.lastError ? 'הסנכרון נכשל' : 'סונכרן ✔'); },
+  'push-sync': async () => { await syncNow(); await pushSync(); toast(state.push.lastError ? 'הסנכרון נכשל' : 'סונכרן ✔'); },
   'push-off': async () => {
-    if (!confirm('לכבות את התזכורות בטלפון?')) return;
+    if (!confirm('לכבות את התזכורות בטלפון הזה?')) return;
     try {
       const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
       await sub?.unsubscribe();
-      await api('/unsubscribe', { deviceKey: state.push.deviceKey });
+      await api('/push/unsubscribe', { deviceKey: state.push.deviceKey });
     } catch { /* the server forgets unused devices anyway */ }
     Object.assign(state.push, { enabled: false, pending: null, lastError: '' });
     persist();
@@ -750,12 +889,6 @@ const ACTIONS = {
   },
   'export': exportBackup,
   'import': () => document.getElementById('importFile').click(),
-  'reset': async () => {
-    if (!confirm('למחוק את כל הארוחות וההגדרות? אי אפשר לבטל.')) return;
-    state = freshState();
-    await saveState(state);
-    weekOffset = 0; view = 'week'; render();
-  },
 };
 
 document.addEventListener('click', e => {
@@ -763,35 +896,39 @@ document.addEventListener('click', e => {
   if (!b) return;
   if (b.dataset.view) { view = b.dataset.view; render(); window.scrollTo(0, 0); return; }
   const fn = ACTIONS[b.dataset.act];
-  if (fn) { e.preventDefault(); fn(b); }
+  if (!fn) return;
+  if (b.type !== 'radio') e.preventDefault();
+  fn(b);
 });
 document.addEventListener('change', e => {
   const t = e.target;
   if (t.dataset.shopKey !== undefined) {
-    const sh = state.shopping[R.ymd(curWeek())] ||= { checked: {}, extra: [] };
+    const sh = shopWeek();
+    sh.checked ||= {};
     if (t.checked) sh.checked[t.dataset.shopKey] = true; else delete sh.checked[t.dataset.shopKey];
-    save(); render();
+    saveShopWeek(sh); render();
   } else if (t.closest('#types')) {
     saveTypes();
+  } else if (t.closest('#phrases')) {
+    savePhrases();
   } else if (t.dataset.setting) {
-    state.settings[t.dataset.setting] = t.dataset.setting === 'planningDay' ? Number(t.value) : t.value;
-    save(); toast('נשמר');
-  } else if (t.dataset.push === 'serverUrl') {
-    connectServer(t.value);
+    const v = t.dataset.setting === 'planningDay' ? Number(t.value) : t.value;
+    commit({ t: 'settings.set', settings: { [t.dataset.setting]: v } });
+    toast('נשמר');
   } else if (t.id === 'importFile') {
     importBackup(t.files[0]);
     t.value = '';
   }
 });
 document.addEventListener('submit', e => {
+  if (e.target.id === 'loginForm') { e.preventDefault(); submitLogin(e.target); return; }
   if (e.target.id !== 'shopAdd') return;
   e.preventDefault();
-  const input = e.target.elements.item;
-  const name = input.value.trim();
+  const name = e.target.elements.item.value.trim();
   if (!name) return;
-  const sh = state.shopping[R.ymd(curWeek())] ||= { checked: {}, extra: [] };
+  const sh = shopWeek();
   (sh.extra ||= []).push({ id: R.uid(), name });
-  save(); render();
+  saveShopWeek(sh); render();
   document.querySelector('#shopAdd input').focus();
 });
 dlg.addEventListener('click', e => { if (e.target === dlg) dlg.close(); });
@@ -809,10 +946,11 @@ async function init() {
   }
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(console.error);
   navigator.storage?.persist?.().catch(() => {});
-  scheduleSync();
-  const refresh = () => { if (!dlg.open && (view === 'week' || view === 'prep')) render(); };
-  setInterval(refresh, 60000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) { refresh(); scheduleSync(); } });
+  if (state.auth) scheduleSync(100); else loadUsersInfo();
+  const refresh = () => { if (state.auth) { softRender(); scheduleSync(100); } };
+  setInterval(() => { if (!document.hidden) refresh(); }, 60000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+  addEventListener('online', refresh);
 }
 // A tapped notification opens ./?task=<id> (or ./?view=week&week=next): show that task or screen.
 function openFromLink() {

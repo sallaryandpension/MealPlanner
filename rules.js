@@ -88,6 +88,63 @@ export function adjustQuiet(d, s) {
   return { date: x, adjusted: true };
 }
 
+// ---------- shared plan (used by the app and by the server) ----------
+export const USERS = { hadar: 'הדר', or: 'אור' };
+export const otherUser = id => (id === 'hadar' ? 'or' : 'hadar');
+export const DEFAULT_PLAN_MESSAGE = 'בואי נחליט מה אוכלים השבוע';
+const isObj = v => v && typeof v === 'object' && !Array.isArray(v);
+
+// The parts of the data that both phones share.
+export function normalizeDoc(d = {}) {
+  return {
+    types: Array.isArray(d.types) && d.types.length ? d.types : structuredClone(DEFAULT_TYPES),
+    meals: Array.isArray(d.meals) ? d.meals : [],
+    settings: isObj(d.settings) ? d.settings : {},
+    taskStatus: isObj(d.taskStatus) ? d.taskStatus : {},
+    shopping: isObj(d.shopping) ? d.shopping : {},
+    phrases: isObj(d.phrases) ? d.phrases : {},
+  };
+}
+
+// Every change is one small operation, so two phones editing at the same time don't overwrite each other.
+// `doc` is changed in place. `userId` is who sends it (phrases can only be written for the other person).
+export function applyOp(doc, op, userId) {
+  const clearTasks = mealId => { for (const k of Object.keys(doc.taskStatus)) if (k.startsWith(mealId + '|')) delete doc.taskStatus[k]; };
+  switch (op?.t) {
+    case 'meal.put': {
+      if (!isObj(op.meal) || typeof op.meal.id !== 'string') throw new Error('bad meal');
+      const i = doc.meals.findIndex(m => m.id === op.meal.id);
+      if (i >= 0) doc.meals[i] = op.meal; else doc.meals.push(op.meal);
+      if (op.clearTasks) clearTasks(op.meal.id);
+      break;
+    }
+    case 'meal.del': doc.meals = doc.meals.filter(m => m.id !== op.id); clearTasks(op.id); break;
+    case 'task.set': if (op.value) doc.taskStatus[op.id] = op.value; else delete doc.taskStatus[op.id]; break;
+    case 'types.set': if (!Array.isArray(op.types)) throw new Error('bad types'); doc.types = op.types; break;
+    case 'settings.set': if (!isObj(op.settings)) throw new Error('bad settings'); Object.assign(doc.settings, op.settings); break;
+    case 'shop.set': if (op.value) doc.shopping[op.week] = op.value; else delete doc.shopping[op.week]; break;
+    case 'phrases.set':
+      if (!USERS[op.to] || op.to === userId) throw new Error('phrases are written for the other person');
+      if (!Array.isArray(op.list)) throw new Error('bad phrases');
+      doc.phrases[op.to] = op.list.slice(0, 100).map(p => ({ id: String(p.id), text: String(p.text || '').slice(0, 200) })).filter(p => p.text);
+      break;
+    case 'doc.replace': {   // restore from a backup (keeps the phrases)
+      const n = normalizeDoc(op.doc);
+      Object.assign(doc, { types: n.types, meals: n.meals, settings: n.settings, taskStatus: n.taskStatus, shopping: n.shopping });
+      break;
+    }
+    default: throw new Error('unknown change: ' + op?.t);
+  }
+}
+
+// The 7 dates of the week that starts on `sunday` ('YYYY-MM-DD'), computed without time zones.
+export function weekDatesFrom(sunday) {
+  const [y, m, d] = sunday.split('-').map(Number);
+  return [0, 1, 2, 3, 4, 5, 6].map(i => new Date(Date.UTC(y, m - 1, d + i)).toISOString().slice(0, 10));
+}
+// True when every day of that week has at least one meal.
+export const weekIsPlanned = (doc, sunday) => weekDatesFrom(sunday).every(day => (doc.meals || []).some(m => m.date === day));
+
 // One reminder per item that needs prep (a frozen item needs thawing; an item marked fresh needs nothing).
 export function computeMealTasks(meal, types, settings) {
   const mealAt = toDate(meal.date, mealTime(meal, settings));
