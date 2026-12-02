@@ -27,7 +27,12 @@ button, input, select, textarea { font: inherit; color: inherit; }
   position: sticky; top: 0; z-index: 5; background: var(--bg);
   padding: calc(10px + env(safe-area-inset-top)) 16px 8px; border-bottom: 1px solid var(--line);
 }
+.top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .top h1 { margin: 0; font-size: 22px; }
+.msg-btn {
+  border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); font-weight: 700;
+  border-radius: 999px; padding: 6px 12px; font-size: 15px; cursor: pointer; white-space: nowrap;
+}
 main { padding: 12px 14px; max-width: 720px; margin: 0 auto; }
 
 /* bottom tabs */

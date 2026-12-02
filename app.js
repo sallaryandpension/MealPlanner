@@ -2,7 +2,7 @@ import { loadState, saveState } from './db.js';
 import * as R from './rules.js';
 
 // Shown at the bottom of Settings, to check that the phone loaded the latest version. Bump on every release.
-const APP_VERSION = '2026-12-02 (10)';
+const APP_VERSION = '2026-12-02 (11)';
 // The reminder server (Cloudflare Worker). For local testing: localStorage['mealplan.server'] = 'http://localhost:8787'
 const SERVER = (localStorage.getItem('mealplan.server') || 'https://meal-plan-reminders.sallaryandpension.workers.dev').replace(/\/+$/, '');
 const main = document.getElementById('main');
@@ -465,9 +465,42 @@ function savePhrases() {
 }
 
 const VIEWS = { week: viewWeek, prep: viewPrep, shop: viewShop, settings: viewSettings };
+// ---------- messages to the other person ----------
+const QUICK_MESSAGES = ['להוציא את העוף מהמקפיא? 🍗', 'מה אוכלים היום?', 'אני בדרך הביתה 🚗', 'האוכל מוכן! 🍽️', 'צריך משהו מהסופר? 🛒', 'תודה על הארוחה ❤️'];
+function openMessage() {
+  const to = R.USERS[other()];
+  dlg.innerHTML = `<form class="sheet" id="msgForm">
+    <header class="sheet-h"><h2>💬 התראה ל${to}</h2>
+      <button type="button" class="icon-btn" data-act="close" aria-label="סגירה">✕</button></header>
+    <p class="muted">ההודעה תקפוץ ל${to} בטלפון מיד.</p>
+    <div class="type-chips">${QUICK_MESSAGES.map(q => `<button type="button" class="type-chip" data-act="msg-quick" data-text="${esc(q)}">${esc(q)}</button>`).join('')}</div>
+    <label>ההודעה<textarea name="text" rows="3" maxlength="300" placeholder="כותבים כאן…"></textarea></label>
+    <footer class="sheet-f"><button type="submit" class="btn primary">שליחה ל${to} 💬</button></footer>
+  </form>`;
+  const f = document.getElementById('msgForm');
+  f.addEventListener('submit', async e => {
+    e.preventDefault();
+    const text = f.elements.text.value.trim();
+    if (!text) { toast('כותבים הודעה או בוחרים אחת מהמוכנות'); return; }
+    const btn = f.querySelector('button[type=submit]');
+    btn.disabled = true;
+    try {
+      const r = await api('/push/message', { text });
+      dlg.close();
+      toast(r.ok ? `נשלח ל${r.to} ✔` : `ל${r.to} עוד לא הופעלו התראות בטלפון – ההודעה לא הגיעה`);
+    } catch (err) {
+      toast('השליחה נכשלה: ' + err.message);
+      btn.disabled = false;
+    }
+  });
+  dlg.showModal();
+}
+
 function render() {
   const loggedIn = !!state.auth;
   tabs.hidden = !loggedIn;
+  document.getElementById('msgBtn').hidden = !loggedIn;
+  if (loggedIn) document.getElementById('msgTo').textContent = R.USERS[other()];
   main.innerHTML = loggedIn ? VIEWS[view]() : viewLogin();
   document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.view === view));
   document.getElementById('title').textContent = loggedIn ? TITLES[view] : 'תכנון ארוחות';
@@ -827,6 +860,8 @@ async function importBackup(file) {
 const ACTIONS = {
   'login-mode': b => { loginMode = b.value; render(); },
   'login-forgot': () => { loginMode = 'reset'; render(); },
+  'msg-open': () => openMessage(),
+  'msg-quick': b => { const t = document.querySelector('#msgForm textarea'); t.value = b.dataset.text; t.focus(); },
   'login-back': () => { loginMode = 'login'; render(); },
   'logout': async () => {
     if (!confirm('לצאת מהחשבון בטלפון הזה?')) return;
