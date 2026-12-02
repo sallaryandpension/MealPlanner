@@ -2,7 +2,7 @@ import { loadState, saveState } from './db.js';
 import * as R from './rules.js';
 
 // Shown at the bottom of Settings, to check that the phone loaded the latest version. Bump on every release.
-const APP_VERSION = '2026-12-02 (9)';
+const APP_VERSION = '2026-12-02 (10)';
 // The reminder server (Cloudflare Worker). For local testing: localStorage['mealplan.server'] = 'http://localhost:8787'
 const SERVER = (localStorage.getItem('mealplan.server') || 'https://meal-plan-reminders.sallaryandpension.workers.dev').replace(/\/+$/, '');
 const main = document.getElementById('main');
@@ -207,6 +207,19 @@ function taskRow(t) {
 // ---------- login ----------
 let usersInfo = null;
 function viewLogin() {
+  if (loginMode === 'reset') {
+    return `<section class="card form login">
+      <h2>שכחתי סיסמה 🔑</h2>
+      <p class="muted">מקלידים את האימייל שנרשמת איתו ובוחרים סיסמה חדשה.</p>
+      <form id="loginForm">
+        <label>אימייל<input type="email" name="email" autocomplete="username" dir="ltr" required></label>
+        <label>סיסמה חדשה (6 תווים לפחות)<input type="password" name="password" autocomplete="new-password" dir="ltr" minlength="6" required></label>
+        <button class="btn primary wide">שמירת הסיסמה וכניסה</button>
+        <p class="err" id="loginErr"></p>
+      </form>
+      <button class="link-btn" data-act="login-back">→ חזרה לכניסה</button>
+    </section>`;
+  }
   const reg = loginMode === 'register';
   const users = usersInfo?.users || Object.entries(R.USERS).map(([id, name]) => ({ id, name, registered: false }));
   const free = users.filter(u => !u.registered);
@@ -225,6 +238,7 @@ function viewLogin() {
       <button class="btn primary wide"${reg && !free.length ? ' disabled' : ''}>${reg ? 'הרשמה' : 'כניסה'}</button>
       <p class="err" id="loginErr"></p>
     </form>
+    ${reg ? '' : '<button class="link-btn" data-act="login-forgot">שכחתי סיסמה</button>'}
   </section>`;
 }
 async function loadUsersInfo() {
@@ -239,7 +253,9 @@ async function submitLogin(f) {
   try {
     const body = { email: f.elements.email.value, password: f.elements.password.value };
     if (loginMode === 'register') body.userId = f.querySelector('input[name=userId]:checked')?.value;
-    const r = await api(loginMode === 'register' ? '/auth/register' : '/auth/login', body);
+    const r = await api({ register: '/auth/register', reset: '/auth/reset' }[loginMode] || '/auth/login', body);
+    const wasReset = loginMode === 'reset';
+    loginMode = 'login';
     state.auth = { token: r.token, user: r.user };
     // The first phone to log in uploads the plan it already has; otherwise the shared plan replaces this phone's.
     const s = await api('/state/get', {});
@@ -256,7 +272,7 @@ async function submitLogin(f) {
     persist();
     view = 'week';
     render();
-    toast(`ברוך/ה הבא/ה, ${r.user.name}!`);
+    toast(wasReset ? `הסיסמה עודכנה ✔ ברוך/ה הבא/ה, ${r.user.name}!` : `ברוך/ה הבא/ה, ${r.user.name}!`);
     if (state.push.enabled) pushSync();
   } catch (e) {
     err.textContent = e.message;
@@ -810,6 +826,8 @@ async function importBackup(file) {
 // ---------- actions ----------
 const ACTIONS = {
   'login-mode': b => { loginMode = b.value; render(); },
+  'login-forgot': () => { loginMode = 'reset'; render(); },
+  'login-back': () => { loginMode = 'login'; render(); },
   'logout': async () => {
     if (!confirm('לצאת מהחשבון בטלפון הזה?')) return;
     try {

@@ -224,6 +224,7 @@ main { overflow-x: hidden; }
 .lbl { font-size: 14px; color: var(--muted); margin: 0 0 6px; }
 .btn.wide { width: 100%; padding: 12px; font-size: 17px; }
 .login .err { min-height: 1.4em; margin: 10px 0 0; }
+.link-btn { border: 0; background: none; color: var(--accent); font-weight: 600; padding: 6px 0; cursor: pointer; text-decoration: underline; }
 .phrase-row { display: grid; grid-template-columns: 1fr 30px; gap: 6px; align-items: center; padding: 6px 0; }
 #phrases + .btn { margin-top: 8px; }
 .steps { list-style: none; padding: 0; margin: 12px 0 0; display: grid; gap: 8px; }
