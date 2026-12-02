@@ -1,6 +1,8 @@
 import { loadState, saveState } from './db.js';
 import * as R from './rules.js';
 
+// Shown at the bottom of Settings, to check that the phone loaded the latest version. Bump on every release.
+const APP_VERSION = '2026-12-02 (6)';
 const main = document.getElementById('main');
 const dlg = document.getElementById('dlg');
 const TITLES = { week: 'תכנון ארוחות', prep: 'לו״ז הכנות', shop: 'רשימת קניות', settings: 'הגדרות' };
@@ -264,7 +266,8 @@ function viewSettings() {
     </section>
     <section class="card form">
       <button class="btn danger ghost" data-act="reset">מחיקת כל הנתונים</button>
-    </section>`;
+    </section>
+    <p class="muted version">גרסה ${APP_VERSION}</p>`;
 }
 function saveTypes() {
   const rows = [...document.querySelectorAll('#types .type-row')];
@@ -317,7 +320,7 @@ function pushCard() {
   const iosHint = isIOS && !isStandalone()
     ? '<p class="warn-box">באייפון ההתראות עובדות רק כשפותחים את האפליקציה מהאייקון במסך הבית (שיתוף ← הוספה למסך הבית).</p>' : '';
   const buttons = p.enabled
-    ? `<button class="btn" data-act="push-test">התראת בדיקה</button>
+    ? `<button class="btn primary" data-act="push-test">בדיקת התראות</button>
        <button class="btn" data-act="push-sync">סנכרון עכשיו</button>
        <button class="btn ghost danger" data-act="push-off">כיבוי</button>`
     : '<button class="btn primary" data-act="push-on">הפעלת תזכורות</button>';
@@ -327,7 +330,64 @@ function pushCard() {
       placeholder="https://….workers.dev" autocapitalize="off" autocorrect="off" spellcheck="false"></label>
     <p class="muted" id="pushStatus">${pushStatusText()}</p>
     <div class="actions">${buttons}</div>
+    <ol class="steps" id="pushTest" hidden></ol>
   </section>`;
+}
+
+// Step-by-step check, so a failure says exactly where it stopped.
+async function runPushTest() {
+  const box = document.getElementById('pushTest');
+  const steps = [];
+  const draw = () => {
+    box.hidden = false;
+    box.innerHTML = steps.map(s => `<li class="${s.ok === true ? 'ok' : s.ok === false ? 'bad' : 'run'}">
+      <span class="st-mark">${s.ok === true ? '✔' : s.ok === false ? '✖' : '…'}</span>
+      <span>${esc(s.text)}${s.hint ? `<span class="st-hint">${esc(s.hint)}</span>` : ''}</span></li>`).join('');
+  };
+  const step = text => { const s = { text }; steps.push(s); draw(); return s; };
+  const pass = (s, text) => { s.ok = true; if (text) s.text = text; draw(); };
+  const fail = (s, hint) => { s.ok = false; s.hint = hint; draw(); persist(); showPushStatus(); };
+  const service = sub => (/apple/.test(sub?.endpoint) ? 'Apple' : /google/.test(sub?.endpoint) ? 'Google' : 'ההתראות');
+
+  // 0. permission
+  let s = step('1. הרשאה להצגת התראות');
+  if (!pushSupported()) return fail(s, isIOS && !isStandalone() ? 'באייפון צריך לפתוח את האפליקציה מהאייקון במסך הבית.' : 'הדפדפן הזה לא תומך בהתראות.');
+  if (Notification.permission !== 'granted') {
+    return fail(s, Notification.permission === 'denied'
+      ? (isIOS ? 'ההתראות חסומות. הגדרות האייפון ← התראות ← ארוחות ← לאפשר.' : 'ההתראות חסומות. הגדרות האתר בדפדפן ← התראות ← לאפשר.')
+      : 'לוחצים "הפעלת תזכורות" ומאשרים.');
+  }
+  pass(s, '1. יש הרשאה להצגת התראות');
+
+  // 1. push registration on this phone
+  s = step('2. רישום הטלפון לקבלת התראות');
+  let sub;
+  try {
+    sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+    if (!sub) sub = await renewSubscription();
+    pass(s, `2. הטלפון רשום לקבלת התראות (${service(sub)})`);
+  } catch (e) { return fail(s, e.message); }
+
+  // 2. reminder server
+  s = step('3. חיבור לשרת התזכורות');
+  try {
+    ({ sub } = await syncWith(sub));
+    pass(s, `3. השרת מחובר – ${state.push.pending ?? 0} תזכורות ממתינות`);
+  } catch (e) { return fail(s, e.message); }
+
+  // 3. a real push through Apple/Google
+  s = step(`4. שליחת התראה דרך ${service(sub)}`);
+  try {
+    let r = await api('/test', { deviceKey: state.push.deviceKey });
+    if (r.gone) {   // the address had expired: register again and retry once
+      ({ sub } = await syncWith(await renewSubscription()));
+      r = await api('/test', { deviceKey: state.push.deviceKey });
+    }
+    if (r.ok) pass(s, `4. ${service(sub)} קיבלו את ההתראה – היא אמורה להופיע עכשיו`);
+    else fail(s, `${service(sub)} החזירו שגיאה ${r.status || ''} ${r.detail || ''}`.trim());
+  } catch (e) { fail(s, e.message); }
+  persist();
+  showPushStatus();
 }
 function pushStatusText() {
   const p = state.push;
@@ -419,6 +479,31 @@ function nextPlanningTime() {
   }
   return null;
 }
+// The phone's push address expired (Apple/Google answered 404/410): drop it and register again.
+// Works without a tap once permission was granted; if the phone refuses, the user taps "הפעלת תזכורות" again.
+async function renewSubscription() {
+  const reg = await navigator.serviceWorker.ready;
+  const old = await reg.pushManager.getSubscription();
+  await old?.unsubscribe().catch(() => {});
+  const key = state.push.vapidKey || (await api('/vapid-public-key')).publicKey;
+  try {
+    return await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(key) });
+  } catch (e) {
+    state.push.enabled = false;
+    throw new Error('הרישום להתראות פג ולא הצלחתי לחדש אותו לבד. לוחצים שוב "הפעלת תזכורות".');
+  }
+}
+// Sends the reminders; if the server says the push address expired, registers again and retries once.
+async function syncWith(sub) {
+  let res = await api('/sync', { deviceKey: state.push.deviceKey, subscription: sub.toJSON(), reminders: buildReminders() });
+  if (res.resubscribe) {
+    sub = await renewSubscription();
+    res = await api('/sync', { deviceKey: state.push.deviceKey, subscription: sub.toJSON(), reminders: buildReminders() });
+    if (res.resubscribe) throw new Error('גם אחרי רישום מחדש השרת לא מקבל את הטלפון');
+  }
+  Object.assign(state.push, { lastSync: Date.now(), lastError: res.lastError || '', pending: res.pending });
+  return { res, sub };
+}
 function scheduleSync() {
   if (!state.push?.enabled) return;
   clearTimeout(syncTimer);
@@ -433,8 +518,7 @@ async function pushSync() {
       state.push.enabled = false;
       throw new Error('ההרשמה להתראות בוטלה בטלפון. צריך להפעיל מחדש.');
     }
-    const res = await api('/sync', { deviceKey: state.push.deviceKey, subscription: sub.toJSON(), reminders: buildReminders() });
-    Object.assign(state.push, { lastSync: Date.now(), lastError: res.lastError || '', pending: res.pending });
+    await syncWith(sub);
   } catch (e) {
     state.push.lastError = navigator.onLine === false ? 'אין אינטרנט – יסונכרן כשהחיבור יחזור' : e.message;
   }
@@ -639,12 +723,7 @@ const ACTIONS = {
     if (f && dlg.open) updatePreview(f);
   },
   'push-on': () => enablePush(),
-  'push-test': async () => {
-    try {
-      const r = await api('/test', { deviceKey: state.push.deviceKey });
-      toast(r.ok ? 'נשלחה התראת בדיקה – היא אמורה להגיע תוך כמה שניות' : `שירות ההתראות החזיר שגיאה ${r.status}`);
-    } catch (e) { toast('הבדיקה נכשלה: ' + e.message); }
-  },
+  'push-test': () => runPushTest(),
   'push-sync': async () => { await pushSync(); toast(state.push.lastError ? 'הסנכרון נכשל' : 'סונכרן ✔'); },
   'push-off': async () => {
     if (!confirm('לכבות את התזכורות בטלפון?')) return;
