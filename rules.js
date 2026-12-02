@@ -145,7 +145,14 @@ export function weekDatesFrom(sunday) {
 // True when every day of that week has at least one meal.
 export const weekIsPlanned = (doc, sunday) => weekDatesFrom(sunday).every(day => (doc.meals || []).some(m => m.date === day));
 
+// 'YYYY-MM-DDTHH:MM' (a datetime-local value) <-> local Date
+export const parseLocal = s => { const [d, t] = String(s).split('T'); return toDate(d, t); };
+export const toLocalInput = d => `${ymd(d)}T${fmtHM(d)}`;
+// How long before the meal, in words: "45 דקות" / "6 שעות"
+export const leadText = h => (h < 1 ? `${Math.max(0, Math.round(h * 60))} דקות` : `${Math.round(h * 10) / 10} שעות`);
+
 // One reminder per item that needs prep (a frozen item needs thawing; an item marked fresh needs nothing).
+// item.remindAt (optional, 'YYYY-MM-DDTHH:MM') is a time the user picked instead of the recommended one.
 export function computeMealTasks(meal, types, settings) {
   const mealAt = toDate(meal.date, mealTime(meal, settings));
   const out = [];
@@ -155,10 +162,14 @@ export function computeMealTasks(meal, types, settings) {
     if (!type || !ACTIONS[type.action]?.verb || !(hours > 0)) continue;
     if (type.action === 'thaw' && item.frozen === false) continue;
     const plannedAt = new Date(mealAt.getTime() - hours * 3600e3);
-    const { date, adjusted } = adjustQuiet(plannedAt, settings);
+    const recommended = adjustQuiet(plannedAt, settings);
+    const custom = !!item.remindAt;
+    const fireAt = custom ? parseLocal(item.remindAt) : recommended.date;
+    const leadHours = (mealAt - fireAt) / 3600e3;
     out.push({
-      id: `${meal.id}|${item.id}`, title: `${ACTIONS[type.action].verb}: ${itemLabel(item, type)}`,
-      hours, cat: type.action, plannedAt, fireAt: date, adjusted, mealAt,
+      id: `${meal.id}|${item.id}`, itemId: item.id, title: `${ACTIONS[type.action].verb}: ${itemLabel(item, type)}`,
+      hours, cat: type.action, plannedAt, fireAt, adjusted: !custom && recommended.adjusted, mealAt,
+      custom, recommendedAt: recommended.date, leadHours, tooShort: leadHours < hours - 0.01,
     });
   }
   return out.sort((a, b) => a.fireAt - b.fireAt);

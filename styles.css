@@ -166,7 +166,11 @@ dialog::backdrop { background: rgba(0, 0, 0, .4); }
 .frz legend { font-size: 14px; color: var(--muted); padding: 0 4px; }
 .preview { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px 12px; }
 .preview h3 { margin: 0 0 6px; font-size: 15px; }
-.pv-row { padding: 4px 0; font-size: 15px; }
+.pv-row { padding: 8px 0; font-size: 15px; border-top: 1px solid var(--line); }
+.pv-hint { margin: -2px 0 4px; font-size: 13px; }
+.pv-time-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.pv-time { width: auto; flex: 1; min-width: 190px; font-size: 16px; }
+.pv-note { font-size: 13px; margin-top: 3px; }
 .pv-row.warn { color: var(--warn); }
 .warn-txt { font-size: 13px; font-weight: 600; margin-top: 2px; }
 

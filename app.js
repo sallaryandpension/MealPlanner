@@ -2,7 +2,7 @@ import { loadState, saveState } from './db.js';
 import * as R from './rules.js';
 
 // Shown at the bottom of Settings, to check that the phone loaded the latest version. Bump on every release.
-const APP_VERSION = '2026-12-02 (8)';
+const APP_VERSION = '2026-12-02 (9)';
 // The reminder server (Cloudflare Worker). For local testing: localStorage['mealplan.server'] = 'http://localhost:8787'
 const SERVER = (localStorage.getItem('mealplan.server') || 'https://meal-plan-reminders.sallaryandpension.workers.dev').replace(/\/+$/, '');
 const main = document.getElementById('main');
@@ -192,6 +192,7 @@ function taskRow(t) {
     t.status === 'snoozed' ? 'נדחה' : '',
     t.status === 'missed' ? 'לא בוצע' : '',
     t.adjusted ? 'הוקדם בגלל שעות שקט' : '',
+    t.custom ? (t.tooShort ? `⚠️ שעה שנבחרה ידנית – רק ${R.leadText(t.leadHours)} לפני` : 'שעה שנבחרה ידנית') : '',
   ].filter(Boolean).join(' · ');
   return `<div class="task ${t.status}" data-task-id="${id}">
     <div class="t-when">${when(t.fireAt)}</div>
@@ -665,6 +666,7 @@ function itemRow(i) {
     <input class="ir-note" value="${esc(i.note)}" placeholder="הערה, למשל: המבורגר">
     ${t?.action === 'thaw' ? `<label class="check ir-frz"><input type="checkbox" class="ir-frozen"${i.frozen !== false ? ' checked' : ''}> קפוא</label>` : '<span></span>'}
     <button type="button" class="icon-btn small" data-act="del-row" aria-label="הסרה">✕</button>
+    <input type="hidden" class="ir-remind" value="${esc(i.remindAt || '')}">
   </div>`;
 }
 // The first meal of a day defaults to noon, any further one to evening.
@@ -695,8 +697,9 @@ function openMeal(id, date) {
   const f = document.getElementById('mealForm');
   let slotTouched = !!id;
   updatePreview(f);
-  f.addEventListener('input', () => updatePreview(f));
+  f.addEventListener('input', e => { if (!e.target.classList.contains('pv-time')) updatePreview(f); });
   f.addEventListener('change', e => {
+    if (e.target.classList.contains('pv-time')) { if (e.target.value) setItemRemind(f, e.target.dataset.itemId, e.target.value); return; }
     if (e.target.name === 'slot') slotTouched = true;
     if (e.target.name === 'date' && !slotTouched && e.target.value) {
       f.querySelector(`input[name=slot][value=${defaultSlot(e.target.value)}]`).checked = true;
@@ -713,9 +716,20 @@ function readMeal(f) {
     slot: f.querySelector('input[name=slot]:checked')?.value || 'dinner',
     items: [...f.querySelectorAll('.item-row')].map(r => {
       const cb = r.querySelector('.ir-frozen');
-      return { id: r.dataset.itemId, typeId: r.dataset.typeId, note: r.querySelector('.ir-note').value.trim(), frozen: cb ? cb.checked : false };
+      const item = { id: r.dataset.itemId, typeId: r.dataset.typeId, note: r.querySelector('.ir-note').value.trim(), frozen: cb ? cb.checked : false };
+      const remindAt = r.querySelector('.ir-remind').value;
+      if (remindAt) item.remindAt = remindAt;
+      return item;
     }),
   };
+}
+// Warning for a reminder time that leaves too little time (or is after the meal). '' when fine.
+function timeWarning(t, now = new Date()) {
+  const type = t.cat === 'thaw' ? 'הפשרה במקרר' : 'ההכנה';
+  if (t.leadHours <= 0) return 'התזכורת יוצאת אחרי זמן הארוחה.';
+  if (t.tooShort) return `זה רק ${R.leadText(t.leadHours)} לפני הארוחה, ול${type} מומלץ ${R.leadText(t.hours)}. ייתכן שלא יספיק.`;
+  if (t.fireAt < now && t.mealAt > now) return t.cat === 'thaw' ? 'הזמן הזה כבר עבר – ייתכן שאין מספיק זמן להפשרה בטוחה במקרר.' : 'הזמן להכנה הזו כבר עבר.';
+  return '';
 }
 function updatePreview(f) {
   const pv = f.querySelector('#pv');
@@ -724,18 +738,30 @@ function updatePreview(f) {
   if (!m.date || !m.items.length) { pv.hidden = true; return; }
   pv.hidden = false;
   const tasks = R.computeMealTasks(m, state.types, state.settings);
-  const now = new Date();
-  pv.innerHTML = tasks.length ? `<h3>תזכורות שייווצרו</h3>` + tasks.map(t => {
-    const late = t.fireAt < now && t.mealAt > now;
-    const warn = t.cat === 'thaw' ? 'אין מספיק זמן להפשרה בטוחה במקרר. כדאי להחליף יום או לבחור משהו לא קפוא.' : 'הזמן להכנה הזו כבר עבר.';
-    return `<div class="pv-row${late ? ' warn' : ''}">${icon(t.cat)} <b>${when(t.fireAt)} ${R.fmtDM(t.fireAt)}</b> – ${esc(t.title)}
-      ${t.adjusted ? '<span class="muted">(הוקדם בגלל שעות שקט)</span>' : ''}
-      ${late ? `<div class="warn-txt">⚠️ ${warn}</div>` : ''}</div>`;
+  pv.innerHTML = tasks.length ? `<h3>תזכורות שייווצרו</h3><p class="muted pv-hint">אפשר לשנות את השעה של כל תזכורת.</p>` + tasks.map(t => {
+    const warn = timeWarning(t);
+    return `<div class="pv-row${warn ? ' warn' : ''}">
+      <div>${icon(t.cat)} ${esc(t.title)}</div>
+      <div class="pv-time-row">
+        <input type="datetime-local" class="pv-time" data-item-id="${esc(t.itemId)}" value="${R.toLocalInput(t.fireAt)}" aria-label="שעת התזכורת">
+        ${t.custom ? `<button type="button" class="btn small ghost" data-act="pv-reset" data-item-id="${esc(t.itemId)}">↺ מומלץ: ${when(t.recommendedAt)}</button>` : ''}
+      </div>
+      <div class="muted pv-note">${t.custom ? `שעה שבחרת · ${R.leadText(t.leadHours)} לפני הארוחה` : `מומלץ · ${R.leadText(t.leadHours)} לפני הארוחה${t.adjusted ? ' (הוקדם בגלל שעות שקט)' : ''}`}</div>
+      ${warn ? `<div class="warn-txt">⚠️ ${warn}</div>` : ''}</div>`;
   }).join('') : `<p class="muted">אין צורך בהכנה מראש.</p>`;
+}
+// A time picked in the preview is kept on the item (hidden field), then the preview is redrawn with warnings.
+function setItemRemind(f, itemId, value) {
+  const row = [...f.querySelectorAll('.item-row')].find(r => r.dataset.itemId === itemId);
+  if (row) row.querySelector('.ir-remind').value = value;
+  updatePreview(f);
 }
 function saveMeal(f) {
   const m = readMeal(f);
   if (!m.items.length) { toast('בוחרים לפחות סוג אחד (בשר, עוף, דגים…)'); return; }
+  // A time the user picked that leaves too little time: warn, and let them keep it anyway.
+  const risky = R.computeMealTasks(m, state.types, state.settings).filter(t => t.custom && (t.tooShort || t.leadHours <= 0));
+  if (risky.length && !confirm(risky.map(t => `• ${t.title}: ${timeWarning(t)}`).join('\n') + '\n\nלשמור בכל זאת?')) return;
   let clearTasks = false;
   if (dlg.dataset.mealId) {
     const old = state.meals.find(x => x.id === m.id);
@@ -800,6 +826,7 @@ const ACTIONS = {
   'add-meal': b => openMeal(null, b.dataset.date),
   'edit-meal': b => openMeal(b.dataset.id),
   'close': () => dlg.close(),
+  'pv-reset': b => setItemRemind(document.getElementById('mealForm'), b.dataset.itemId, ''),
   'add-item': b => {
     document.getElementById('items').insertAdjacentHTML('beforeend', itemRow({ id: R.uid(), typeId: b.dataset.type, note: '', frozen: true }));
     document.querySelector('#items .item-row:last-child .ir-note').focus();
