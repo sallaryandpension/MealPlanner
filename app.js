@@ -2,7 +2,7 @@ import { loadState, saveState } from './db.js';
 import * as R from './rules.js';
 
 // Shown at the bottom of Settings, to check that the phone loaded the latest version. Bump on every release.
-const APP_VERSION = '2026-12-02 (6)';
+const APP_VERSION = '2026-12-02 (7)';
 const main = document.getElementById('main');
 const dlg = document.getElementById('dlg');
 const TITLES = { week: 'תכנון ארוחות', prep: 'לו״ז הכנות', shop: 'רשימת קניות', settings: 'הגדרות' };
@@ -321,6 +321,7 @@ function pushCard() {
     ? '<p class="warn-box">באייפון ההתראות עובדות רק כשפותחים את האפליקציה מהאייקון במסך הבית (שיתוף ← הוספה למסך הבית).</p>' : '';
   const buttons = p.enabled
     ? `<button class="btn primary" data-act="push-test">בדיקת התראות</button>
+       <button class="btn primary" data-act="push-delay">התראה בעוד 5 שניות</button>
        <button class="btn" data-act="push-sync">סנכרון עכשיו</button>
        <button class="btn ghost danger" data-act="push-off">כיבוי</button>`
     : '<button class="btn primary" data-act="push-on">הפעלת תזכורות</button>';
@@ -724,6 +725,17 @@ const ACTIONS = {
   },
   'push-on': () => enablePush(),
   'push-test': () => runPushTest(),
+  // The server sends it 5 seconds later, so there is time to close the app or lock the screen.
+  'push-delay': async () => {
+    try {
+      let r = await api('/test', { deviceKey: state.push.deviceKey, delay: 5 });
+      if (r.gone) {   // expired push address: register again and retry once
+        await syncWith(await renewSubscription());
+        r = await api('/test', { deviceKey: state.push.deviceKey, delay: 5 });
+      }
+      toast(r.ok ? 'ההתראה תגיע בעוד 5 שניות – אפשר לסגור את האפליקציה או לנעול מסך' : 'השליחה נכשלה – כדאי להריץ "בדיקת התראות"');
+    } catch (e) { toast('השליחה נכשלה: ' + e.message); }
+  },
   'push-sync': async () => { await pushSync(); toast(state.push.lastError ? 'הסנכרון נכשל' : 'סונכרן ✔'); },
   'push-off': async () => {
     if (!confirm('לכבות את התזכורות בטלפון?')) return;
