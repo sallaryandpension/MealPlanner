@@ -59,16 +59,48 @@ export const ACTIONS = {
 };
 export const DEFAULT_TYPES = [
   { id: 't-beef', name: 'בשר', icon: '🥩', action: 'thaw', hours: 24 },
-  { id: 't-chicken', name: 'עוף', icon: '🍗', action: 'thaw', hours: 24 },
+  { id: 't-chicken', name: 'עוף', icon: '🍗', action: 'thaw', hours: 24, options: [
+    { id: 'thick', label: 'עבה', hours: 24 }, { id: 'thin', label: 'דק', hours: 12 }] },
   { id: 't-fish', name: 'דגים', icon: '🐟', action: 'thaw', hours: 12 },
   { id: 't-sausage', name: 'נקניקיות', icon: '🌭', action: 'thaw', hours: 1 },
+  { id: 't-none', name: 'ללא הפשרה', icon: '🍽️', action: 'none', hours: 0 },
 ];
-// Bumped when a new default type is added, so existing phones get it once (and can still delete it).
-export const TYPES_VERSION = 2;
+// Bumped when the default types change, so an existing plan gets the additions once (and they can still be deleted).
+export const TYPES_VERSION = 3;
+export function upgradeTypes(types, from) {
+  const out = structuredClone(types);
+  const add = id => {
+    const t = DEFAULT_TYPES.find(x => x.id === id);
+    if (!out.some(x => x.id === id || x.name === t.name)) out.push(structuredClone(t));
+  };
+  if (from < 2) add('t-sausage');
+  if (from < 3) {
+    add('t-none');
+    const chicken = out.find(t => t.id === 't-chicken');   // only if its time was never changed
+    if (chicken && !chicken.options && chicken.action === 'thaw' && Number(chicken.hours) === 24) {
+      chicken.options = structuredClone(DEFAULT_TYPES.find(t => t.id === 't-chicken').options);
+    }
+  }
+  return out;
+}
+
+// A type can have several prep times (thick / thin chicken). The first one is the default.
+// Types saved before that have just `hours`.
+export const typeOptions = type => (type?.options?.length ? type.options : [{ id: 'base', label: '', hours: Number(type?.hours) || 0 }]);
+// The prep time that applies to this item, or null when it needs no prep ("ללא הפשרה").
+export function prepOption(item, type) {
+  if (!type || !ACTIONS[type.action]?.verb) return null;
+  if (type.action === 'thaw' && item.frozen === false) return null;
+  const options = typeOptions(type);
+  return options.find(o => o.id === item.optionId) || options[0];
+}
 
 export function itemLabel(item, type) {
   if (!type) return item.note || 'סוג שנמחק';
-  return item.note ? `${type.name} – ${item.note}` : type.name;
+  if (type.id === 't-none') return item.note || type.name;
+  const option = prepOption(item, type)?.label;
+  const name = option ? `${type.name} ${option}` : type.name;
+  return item.note ? `${name} – ${item.note}` : name;
 }
 export function mealLabel(meal, types) {
   return (meal.items || []).map(i => itemLabel(i, types.find(t => t.id === i.typeId))).join(', ') || 'ארוחה';
@@ -149,7 +181,7 @@ export const weekIsPlanned = (doc, sunday) => weekDatesFrom(sunday).every(day =>
 export const parseLocal = s => { const [d, t] = String(s).split('T'); return toDate(d, t); };
 export const toLocalInput = d => `${ymd(d)}T${fmtHM(d)}`;
 // How long before the meal, in words: "45 דקות" / "6 שעות"
-export const leadText = h => (h < 1 ? `${Math.max(0, Math.round(h * 60))} דקות` : `${Math.round(h * 10) / 10} שעות`);
+export const leadText = h => (Math.round(h * 10) === 10 ? 'שעה' : h < 1 ? `${Math.max(0, Math.round(h * 60))} דקות` : `${Math.round(h * 10) / 10} שעות`);
 
 // One reminder per item that needs prep (a frozen item needs thawing; an item marked fresh needs nothing).
 // item.remindAt (optional, 'YYYY-MM-DDTHH:MM') is a time the user picked instead of the recommended one.
@@ -158,9 +190,8 @@ export function computeMealTasks(meal, types, settings) {
   const out = [];
   for (const item of meal.items || []) {
     const type = types.find(t => t.id === item.typeId);
-    const hours = Number(type?.hours);
-    if (!type || !ACTIONS[type.action]?.verb || !(hours > 0)) continue;
-    if (type.action === 'thaw' && item.frozen === false) continue;
+    const hours = Number(prepOption(item, type)?.hours);
+    if (!(hours > 0)) continue;
     const plannedAt = new Date(mealAt.getTime() - hours * 3600e3);
     const recommended = adjustQuiet(plannedAt, settings);
     const custom = !!item.remindAt;

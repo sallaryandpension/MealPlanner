@@ -2,7 +2,7 @@ import { loadState, saveState } from './db.js';
 import * as R from './rules.js';
 
 // Shown at the bottom of Settings, to check that the phone loaded the latest version. Bump on every release.
-const APP_VERSION = '2026-12-02 (11)';
+const APP_VERSION = '2026-12-08 (12)';
 // The reminder server (Cloudflare Worker). For local testing: localStorage['mealplan.server'] = 'http://localhost:8787'
 const SERVER = (localStorage.getItem('mealplan.server') || 'https://meal-plan-reminders.sallaryandpension.workers.dev').replace(/\/+$/, '');
 const main = document.getElementById('main');
@@ -60,10 +60,8 @@ function fixMeals(meals) {
 }
 function migrate(s) {
   const v1 = !s.version || s.version < 2;
-  let types = Array.isArray(s.types) && s.types.length ? s.types : structuredClone(R.DEFAULT_TYPES);
-  if ((s.typesVersion || 1) < R.TYPES_VERSION) {  // add new default types this phone hasn't seen yet
-    for (const t of R.DEFAULT_TYPES) if (!types.some(x => x.id === t.id || x.name === t.name)) types.push(structuredClone(t));
-  }
+  const types = Array.isArray(s.types) && s.types.length
+    ? R.upgradeTypes(s.types, s.settings?.typesVersion || s.typesVersion || 1) : structuredClone(R.DEFAULT_TYPES);
   return {
     version: 3,
     typesVersion: R.TYPES_VERSION,
@@ -113,6 +111,12 @@ function applyServerDoc(doc, version) {
   state.meals = fixMeals(state.meals);
   state.docVersion = version;
   for (const op of state.outbox) { try { R.applyOp(state, op, me()); } catch { /* dropped by the server anyway */ } }
+  // The shared plan gets new default types once; the version is kept in the shared settings.
+  const v = state.settings.typesVersion || 2;
+  if (v < R.TYPES_VERSION) {
+    commit({ t: 'types.set', types: R.upgradeTypes(state.types, v) });
+    commit({ t: 'settings.set', settings: { typesVersion: R.TYPES_VERSION } });
+  }
 }
 let syncing = false, syncAgain = false;
 function scheduleSync(ms = 1500) {
@@ -308,8 +312,10 @@ function viewWeek() {
 function mealCard(m) {
   const items = (m.items || []).map(i => {
     const t = typeById(i.typeId);
-    const frozen = t?.action === 'thaw' && i.frozen !== false ? ' <span class="badge">קפוא</span>' : '';
-    return `<span class="m-item">${t?.icon || '🍽️'} <b>${esc(t?.name || '')}</b>${i.note ? `${t ? ' – ' : ''}${esc(i.note)}` : ''}${frozen}</span>`;
+    const option = R.prepOption(i, t);
+    const frozen = t?.action === 'thaw' && option ? ` <span class="badge">קפוא${option.label ? ' · ' + esc(option.label) : ''}</span>` : '';
+    const name = t?.id === 't-none' && i.note ? '' : t?.name || '';   // a no-thaw meal is known by its note
+    return `<span class="m-item">${t?.icon || '🍽️'} <b>${esc(name)}</b>${i.note ? `${name ? ' – ' : ''}${esc(i.note)}` : ''}${frozen}</span>`;
   }).join('');
   const chips = tasksForMeal(m).map(t => `<span class="chip ${t.status}">${icon(t.cat)} ${when(t.fireAt)}</span>`).join('');
   return `<button class="meal" data-act="edit-meal" data-id="${m.id}">
@@ -347,7 +353,8 @@ function shopData(ws) {
     for (const i of m.items || []) {
       const t = typeById(i.typeId);
       if (t?.action === 'thaw' && i.frozen !== false) continue; // already in the freezer
-      items.push({ key: `m:${m.id}:${i.id}`, name: R.itemLabel(i, t), sub: R.DAYS[R.parseYmd(m.date).getDay()], aisle: R.guessAisle(t?.name || i.note) });
+      if (t?.id === 't-none' && !i.note) continue;              // nothing to buy by name
+      items.push({ key: `m:${m.id}:${i.id}`, name: R.itemLabel(i, t), sub: R.DAYS[R.parseYmd(m.date).getDay()], aisle: R.guessAisle(t && t.id !== 't-none' ? t.name : i.note) });
     }
   }
   for (const x of sh.extra || []) items.push({ key: 'x:' + x.id, name: x.name, aisle: R.guessAisle(x.name), extra: x.id });
@@ -380,6 +387,11 @@ function viewShop() {
   return html;
 }
 
+const optRow = (o = {}) => `<div class="opt-row" data-opt-id="${esc(o.id || R.uid())}">
+    <input class="op-label" value="${esc(o.label)}" placeholder="למשל: עבה" aria-label="שם הזמן" maxlength="30">
+    <label class="ty-hours"><input type="number" class="op-h" min="0" step="0.5" inputmode="decimal" value="${o.hours ?? 12}"> ש׳ לפני</label>
+    <button type="button" class="icon-btn small" data-act="del-opt" aria-label="הסרת הזמן">✕</button>
+  </div>`;
 function typeRow(t = {}) {
   const actOpts = Object.entries(R.ACTIONS).map(([k, a]) => `<option value="${k}"${k === (t.action || 'thaw') ? ' selected' : ''}>${a.label}</option>`).join('');
   return `<div class="type-row" data-type-id="${esc(t.id || R.uid())}">
@@ -387,7 +399,10 @@ function typeRow(t = {}) {
     <input class="ty-name" value="${esc(t.name)}" placeholder="למשל: הודו" aria-label="שם">
     <button type="button" class="icon-btn small" data-act="del-row" aria-label="הסרה">✕</button>
     <select class="ty-action" aria-label="הכנה">${actOpts}</select>
-    <label class="ty-hours"><input type="number" class="ty-h" min="0" step="1" inputmode="numeric" value="${t.hours ?? 24}"> ש׳ לפני</label>
+    <div class="ty-opts"${t.action === 'none' ? ' hidden' : ''}>
+      <div class="opt-list">${R.typeOptions({ hours: 24, ...t }).map(optRow).join('')}</div>
+      <button type="button" class="link-btn" data-act="add-opt">+ זמן נוסף</button>
+    </div>
   </div>`;
 }
 const phraseRow = (p = {}) => `<div class="phrase-row" data-phrase-id="${esc(p.id || R.uid())}">
@@ -418,7 +433,7 @@ function viewSettings() {
     </section>
     <section class="card form">
       <h2>סוגי מנות</h2>
-      <p class="muted">מה אפשר לבחור בכל ארוחה, ומתי להזכיר. למשל בשר: הפשרה 24 שעות לפני.</p>
+      <p class="muted">מה אפשר לבחור בכל ארוחה, ומתי להזכיר. לכל סוג אפשר להגדיר כמה זמנים, למשל עוף עבה ועוף דק. הראשון הוא ברירת המחדל.</p>
       <div id="types">${state.types.map(typeRow).join('')}</div>
       <button class="btn small" data-act="add-type">+ סוג</button>
     </section>
@@ -447,13 +462,20 @@ function viewSettings() {
     <p class="muted version">גרסה ${APP_VERSION}</p>`;
 }
 function saveTypes() {
-  const types = [...document.querySelectorAll('#types .type-row')].map(r => ({
-    id: r.dataset.typeId,
-    icon: r.querySelector('.ty-icon').value.trim() || '🍽️',
-    name: r.querySelector('.ty-name').value.trim(),
-    action: r.querySelector('.ty-action').value,
-    hours: Math.max(0, Number(r.querySelector('.ty-h').value) || 0),
-  })).filter(t => t.name);
+  const types = [...document.querySelectorAll('#types .type-row')].map(r => {
+    const action = r.querySelector('.ty-action').value;
+    r.querySelector('.ty-opts').hidden = action === 'none';
+    const options = [...r.querySelectorAll('.opt-row')].map(o => ({
+      id: o.dataset.optId, label: o.querySelector('.op-label').value.trim(),
+      hours: Math.max(0, Number(o.querySelector('.op-h').value) || 0),
+    }));
+    return {
+      id: r.dataset.typeId,
+      icon: r.querySelector('.ty-icon').value.trim() || '🍽️',
+      name: r.querySelector('.ty-name').value.trim(),
+      action, hours: options[0].hours, options,
+    };
+  }).filter(t => t.name);
   commit({ t: 'types.set', types });
   toast('נשמר');
 }
@@ -708,13 +730,24 @@ async function runPushTest() {
 }
 
 // ---------- meal dialog ----------
+// Which prep time applies to this item: one of the type's times, or (for thawing) none at all.
+function prepSelect(i, t) {
+  if (!t || !R.ACTIONS[t.action]?.verb) return '';
+  const options = R.typeOptions(t), chosen = R.prepOption(i, t);
+  if (t.action !== 'thaw' && options.length < 2) return '';
+  const a = R.ACTIONS[t.action];
+  return `<select class="ir-prep" aria-label="זמן ${a.label}">
+    ${options.map(o => `<option value="${esc(o.id)}"${o === chosen ? ' selected' : ''}>${a.icon} ${a.label}${o.label ? ' – ' + esc(o.label) : ''}: ${R.leadText(o.hours)}</option>`).join('')}
+    ${t.action === 'thaw' ? `<option value="none"${chosen ? '' : ' selected'}>ללא הפשרה</option>` : ''}
+  </select>`;
+}
 function itemRow(i) {
   const t = typeById(i.typeId);
   return `<div class="item-row" data-item-id="${esc(i.id)}" data-type-id="${esc(i.typeId)}">
     <span class="ir-name">${t?.icon || '🍽️'} ${esc(t?.name || 'אחר')}</span>
-    <input class="ir-note" value="${esc(i.note)}" placeholder="הערה, למשל: המבורגר">
-    ${t?.action === 'thaw' ? `<label class="check ir-frz"><input type="checkbox" class="ir-frozen"${i.frozen !== false ? ' checked' : ''}> קפוא</label>` : '<span></span>'}
+    <input class="ir-note" value="${esc(i.note)}" placeholder="${t?.id === 't-none' ? 'מה אוכלים? למשל: פסטה' : 'הערה, למשל: המבורגר'}">
     <button type="button" class="icon-btn small" data-act="del-row" aria-label="הסרה">✕</button>
+    ${prepSelect(i, t)}
     <input type="hidden" class="ir-remind" value="${esc(i.remindAt || '')}">
   </div>`;
 }
@@ -749,6 +782,7 @@ function openMeal(id, date) {
   f.addEventListener('input', e => { if (!e.target.classList.contains('pv-time')) updatePreview(f); });
   f.addEventListener('change', e => {
     if (e.target.classList.contains('pv-time')) { if (e.target.value) setItemRemind(f, e.target.dataset.itemId, e.target.value); return; }
+    if (e.target.classList.contains('ir-prep')) e.target.closest('.item-row').querySelector('.ir-remind').value = '';   // new prep time -> its recommended reminder
     if (e.target.name === 'slot') slotTouched = true;
     if (e.target.name === 'date' && !slotTouched && e.target.value) {
       f.querySelector(`input[name=slot][value=${defaultSlot(e.target.value)}]`).checked = true;
@@ -764,8 +798,10 @@ function readMeal(f) {
     date: f.elements.date.value,
     slot: f.querySelector('input[name=slot]:checked')?.value || 'dinner',
     items: [...f.querySelectorAll('.item-row')].map(r => {
-      const cb = r.querySelector('.ir-frozen');
-      const item = { id: r.dataset.itemId, typeId: r.dataset.typeId, note: r.querySelector('.ir-note').value.trim(), frozen: cb ? cb.checked : false };
+      const prep = r.querySelector('.ir-prep')?.value;
+      const thaw = typeById(r.dataset.typeId)?.action === 'thaw';
+      const item = { id: r.dataset.itemId, typeId: r.dataset.typeId, note: r.querySelector('.ir-note').value.trim(), frozen: thaw && prep !== 'none' };
+      if (prep && prep !== 'none') item.optionId = prep;
       const remindAt = r.querySelector('.ir-remind').value;
       if (remindAt) item.remindAt = remindAt;
       return item;
@@ -926,6 +962,16 @@ const ACTIONS = {
   'add-type': () => {
     document.getElementById('types').insertAdjacentHTML('beforeend', typeRow({}));
     document.querySelector('#types .type-row:last-child .ty-name').focus();
+  },
+  'add-opt': b => {
+    const list = b.closest('.ty-opts').querySelector('.opt-list');
+    list.insertAdjacentHTML('beforeend', optRow());
+    list.querySelector('.opt-row:last-child .op-label').focus();
+  },
+  'del-opt': b => {
+    if (b.closest('.opt-list').children.length < 2) { toast('צריך להישאר לפחות זמן אחד. אפשר לבחור "בלי הכנה"'); return; }
+    b.closest('.opt-row').remove();
+    saveTypes();
   },
   'add-phrase': () => {
     document.getElementById('phrases').insertAdjacentHTML('beforeend', phraseRow({}));
